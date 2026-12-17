@@ -5,20 +5,24 @@ struct ResultView: View {
         /// Shown right after a scan: can continue scanning, start over, or save to the library.
         case afterScan(onContinue: () -> Void, onNewScan: () -> Void)
         /// Opened from the library (already saved).
-        case library(title: String, onClose: () -> Void)
+        case library(scan: SavedScan, onClose: () -> Void)
     }
 
-    let mesh: CapturedMesh
+    @State private var mesh: CapturedMesh
     /// The raw capture behind the mesh (photos, depth frames, ARKit mesh), when it is available.
     let capture: CaptureFolder?
     let mode: Mode
+    /// The library entry of this model: the opened scan, or the one saved from here.
+    @State private var savedScan: SavedScan?
+    private let canReprocess: Bool
+    @StateObject private var reprocessor = ReprocessModel()
+    @State private var showReprocess = false
 
     @EnvironmentObject private var store: ScanStore
     @State private var options: MeshPreviewOptions
     @StateObject private var exporter = ExportModel()
     @State private var showSaveAlert = false
     @State private var saveName = ""
-    @State private var savedName: String?
     @State private var isSaving = false
     @State private var saveError: String?
     @State private var isMeasuring = false
@@ -27,10 +31,19 @@ struct ResultView: View {
     @State private var showHelp = false
 
     init(mesh: CapturedMesh, capture: CaptureFolder? = nil, mode: Mode) {
-        self.mesh = mesh
+        _mesh = State(initialValue: mesh)
         self.capture = capture
         self.mode = mode
+        canReprocess = capture?.isComplete ?? false
+        if case .library(let scan, _) = mode {
+            _savedScan = State(initialValue: scan)
+        }
         _options = State(initialValue: MeshPreviewOptions(colorMode: mesh.defaultColorMode))
+    }
+
+    private var savedName: String? {
+        if case .afterScan = mode { return savedScan?.name }
+        return nil
     }
 
     /// Adds tapped points to the measurement while the measuring tool is on.
@@ -42,7 +55,7 @@ struct ResultView: View {
     private var title: String {
         switch mode {
         case .afterScan: return "Scan Result"
-        case .library(let title, _): return title
+        case .library(let scan, _): return savedScan?.name ?? scan.name
         }
     }
 
@@ -81,7 +94,7 @@ struct ResultView: View {
                         } label: {
                             Label(savedName == nil ? "Save" : "Saved", systemImage: savedName == nil ? "tray.and.arrow.down" : "checkmark")
                         }
-                        .disabled(mesh.isEmpty || isSaving || savedName != nil)
+                        .disabled(mesh.isEmpty || isSaving || savedName != nil || reprocessor.isRunning)
                     case .library(_, let onClose):
                         Button("Close", action: onClose)
                     }
@@ -97,10 +110,29 @@ struct ResultView: View {
                     } label: {
                         Label("Export", systemImage: "square.and.arrow.down")
                     }
-                    .disabled(mesh.isEmpty || exporter.isExporting)
+                    .disabled(mesh.isEmpty || exporter.isExporting || reprocessor.isRunning)
                 }
             }
             .overlay {
+                if reprocessor.isRunning {
+                    VStack(spacing: 12) {
+                        Text("Reprocessing…").font(.headline)
+                        Text(reprocessor.message)
+                            .font(.subheadline)
+                            .multilineTextAlignment(.center)
+                        if let fraction = reprocessor.fraction {
+                            ProgressView(value: fraction)
+                                .frame(width: 220)
+                        } else {
+                            ProgressView()
+                        }
+                        Text("Keep the app open until it's done.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(24)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                }
                 if exporter.isExporting {
                     VStack(spacing: 12) {
                         Text("Exporting…").font(.headline)
@@ -114,6 +146,13 @@ struct ResultView: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                 }
             }
+            .alert("Reprocessing failed",
+                   isPresented: Binding(get: { reprocessor.errorMessage != nil },
+                                        set: { if !$0 { reprocessor.errorMessage = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(reprocessor.errorMessage ?? "")
+            }
             .alert("Export failed",
                    isPresented: Binding(get: { exporter.errorMessage != nil },
                                         set: { if !$0 { exporter.errorMessage = nil } })) {
@@ -125,6 +164,11 @@ struct ResultView: View {
         .sheet(isPresented: $showExport) {
             ExportSheet(mesh: mesh, colorMode: options.colorMode) { format, detail in
                 exporter.export(mesh, format: format, colorMode: options.colorMode, detail: detail)
+            }
+        }
+        .sheet(isPresented: $showReprocess) {
+            ReprocessSheet { processingOptions in
+                reprocess(with: processingOptions)
             }
         }
         .alert("Save to library", isPresented: $showSaveAlert) {
@@ -142,11 +186,30 @@ struct ResultView: View {
         Task {
             do {
                 let scan = try await store.save(mesh, name: name, capture: keptCapture)
-                savedName = scan.name
+                savedScan = scan
             } catch {
                 saveError = error.localizedDescription
             }
             isSaving = false
+        }
+    }
+
+    /// Builds the model again from the raw capture; a saved scan is updated in the library.
+    private func reprocess(with processingOptions: ProcessingOptions) {
+        guard let capture, !reprocessor.isRunning else { return }
+        Task {
+            guard let newMesh = await reprocessor.run(capture, options: processingOptions) else { return }
+            isMeasuring = false
+            measurement.clear()
+            mesh = newMesh
+            options.colorMode = newMesh.defaultColorMode
+            if let scan = savedScan {
+                do {
+                    savedScan = try await store.replaceMesh(of: scan, with: newMesh)
+                } catch {
+                    saveError = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -167,6 +230,29 @@ struct ResultView: View {
                 Label("Saved to library as “\(savedName)”", systemImage: "checkmark.circle.fill")
                     .font(.caption)
                     .foregroundStyle(.green)
+            }
+
+            if !mesh.processingNotes.isEmpty || canReprocess {
+                HStack(alignment: .top) {
+                    if !mesh.processingNotes.isEmpty {
+                        ProcessingNotesView(notes: mesh.processingNotes)
+                    } else {
+                        Text("Saved with its raw capture: it can be built again with other settings.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    if canReprocess {
+                        Button {
+                            showReprocess = true
+                        } label: {
+                            Label("Reprocess", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(reprocessor.isRunning || exporter.isExporting)
+                    }
+                }
             }
 
             Picker("Colors", selection: $options.colorMode) {

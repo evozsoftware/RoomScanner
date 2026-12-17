@@ -68,6 +68,12 @@ struct HelpView: View {
                     HelpRow("slider.horizontal.3", "Export detail",
                             "Fewer triangles make smaller files that open faster on a PC. Colors, texture, and edges "
                             + "are kept; flat areas lose the most triangles.")
+                    HelpRow("gearshape.2", "How this model was made",
+                            "Lists what processing did: how far photos and depth were shifted to line up, which mesh "
+                            + "was used, and how many photos made the texture.")
+                    HelpRow("arrow.triangle.2.circlepath", "Reprocess",
+                            "Builds the model again from the raw capture with other settings, e.g. High instead of "
+                            + "Standard mesh detail. Nothing is scanned again. A saved scan is updated in place.")
                 }
 
                 Section("Export formats") {
@@ -93,6 +99,21 @@ struct HelpView: View {
                     HelpRow("square.and.arrow.up", "Exports",
                             "A simple 3D model (USDZ), the floor plan as an image (PNG), and all measurements as "
                             + "data (JSON).")
+                }
+
+                Section("Object (Object Capture)") {
+                    HelpRow("cube", "What you get",
+                            "Apple's Object Capture photographs one object while you circle it and builds a detailed, "
+                            + "textured USDZ model on the iPhone. Best for things from a mug to a chair.")
+                    HelpRow("viewfinder", "Detect and capture",
+                            "Aim at the object and tap Detect object, fit the box around it, then Start capture. "
+                            + "Photos are taken automatically while you walk around.")
+                    HelpRow("arrow.3.trianglepath", "Passes",
+                            "After each circle choose Another pass (a different height), Flip (turn the object over "
+                            + "to capture its bottom), or Finish. Three passes give the best result.")
+                    HelpRow("arkit", "The model",
+                            "Saved to Documents/Scans as USDZ. Tap it in the Library to view it in 3D or AR, or share "
+                            + "it to your PC.")
                 }
 
                 Section("Library") {

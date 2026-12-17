@@ -18,6 +18,8 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     case mesh
     /// Apple RoomPlan: walls, doors, windows and furniture with their sizes.
     case floorPlan
+    /// Apple Object Capture: a photogrammetry model of one object.
+    case object
 
     var id: String { rawValue }
 
@@ -25,6 +27,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         switch self {
         case .mesh: return "3D scan"
         case .floorPlan: return "Floor plan"
+        case .object: return "Object"
         }
     }
 
@@ -36,6 +39,9 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .floorPlan:
             return "Uses Apple RoomPlan to find walls, doors, windows, and furniture. You get a clean floor plan "
                 + "with wall lengths and sizes, plus a simple 3D model of the room."
+        case .object:
+            return "Uses Apple Object Capture for one object (a shoe, a chair, a statue): you circle it while photos "
+                + "are taken, then the iPhone builds a detailed, textured USDZ model."
         }
     }
 
@@ -55,6 +61,12 @@ enum CaptureMode: String, CaseIterable, Identifiable {
                 "Follow the on-screen hints: pan slowly across every wall, door, and window.",
                 "Tap Done when the outline is complete, then open the floor plan.",
             ]
+        case .object:
+            return [
+                "Put the object on a plain surface with room to walk around it, in even light.",
+                "Tap Start, aim at the object, tap Detect object, and fit the box around it.",
+                "Circle it slowly two or three times at different heights; then the model is built (a few minutes).",
+            ]
         }
     }
 
@@ -62,6 +74,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         switch self {
         case .mesh: return "Start 3D scan"
         case .floorPlan: return "Start floor plan"
+        case .object: return "Start object scan"
         }
     }
 }
@@ -76,6 +89,7 @@ struct ScanView: View {
     @State private var showLibrary = false
     @State private var showHelp = false
     @State private var showFloorPlan = false
+    @State private var showObjectCapture = false
     @State private var showSettings = false
     @State private var confirmStartOver = false
     @AppStorage("captureMode") private var captureMode: CaptureMode = .mesh
@@ -86,6 +100,12 @@ struct ScanView: View {
                 .ignoresSafeArea()
                 .fullScreenCover(isPresented: $showFloorPlan, onDismiss: { scanner.unsuspend() }) {
                     FloorPlanFlowView()
+                }
+                .background {
+                    Color.clear
+                        .fullScreenCover(isPresented: $showObjectCapture, onDismiss: { scanner.unsuspend() }) {
+                            ObjectCaptureFlowView()
+                        }
                 }
 
             VStack {
@@ -209,6 +229,11 @@ struct ScanView: View {
                     .font(.footnote)
                     .foregroundStyle(.red)
             }
+            if captureMode == .object && !ObjectCaptureModel.isSupported {
+                Text("Object Capture is not available on this device.")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
 
             Button(action: start) {
                 Label(captureMode.startTitle, systemImage: "record.circle")
@@ -216,7 +241,7 @@ struct ScanView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .disabled(captureMode == .floorPlan && !FloorPlanCapture.isSupported)
+            .disabled(!isModeSupported)
         }
         .padding(14)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -265,7 +290,8 @@ struct ScanView: View {
                 Text(scanner.processingMessage)
                     .font(.headline)
                     .monospacedDigit()
-                Text("Merging the mesh, then coloring and texturing it from your photos.")
+                Text("Aligning the photos, building the mesh, then texturing it. High and Fine mesh detail "
+                     + "take longer.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -307,6 +333,14 @@ struct ScanView: View {
         }
     }
 
+    private var isModeSupported: Bool {
+        switch captureMode {
+        case .mesh: return true
+        case .floorPlan: return FloorPlanCapture.isSupported
+        case .object: return ObjectCaptureModel.isSupported
+        }
+    }
+
     private func start() {
         switch captureMode {
         case .mesh:
@@ -314,6 +348,9 @@ struct ScanView: View {
         case .floorPlan:
             scanner.suspend()
             showFloorPlan = true
+        case .object:
+            scanner.suspend()
+            showObjectCapture = true
         }
     }
 

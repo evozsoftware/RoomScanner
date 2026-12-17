@@ -71,6 +71,8 @@ struct CapturedMesh: Identifiable, Sendable {
     var chunks: [MeshChunk] = []
     /// The photo-textured version of the mesh. Nil when no texture could be built.
     var textured: TexturedMesh? = nil
+    /// What processing did (alignment, mesh source, texture), shown on the result screen. Not saved.
+    var processingNotes: [String] = []
 
     var vertexCount: Int { vertices.count }
     var triangleCount: Int { indices.count / 3 }

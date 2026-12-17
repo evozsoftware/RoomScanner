@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 
 /// Saved scans (open / rename / delete) and exported files (share / rename / delete).
@@ -11,6 +12,7 @@ struct LibraryView: View {
     @State private var renameTarget: RenameTarget?
     @State private var renameText = ""
     @State private var captureToDelete: SavedScan?
+    @State private var previewURL: URL?
 
     enum RenameTarget: Identifiable {
         case scan(SavedScan)
@@ -80,6 +82,12 @@ struct LibraryView: View {
                     }
                     ForEach(store.exports) { file in
                         fileRow(file)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if file.url.pathExtension.lowercased() == "usdz" {
+                                    previewURL = file.url
+                                }
+                            }
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) { store.delete(file) } label: {
                                     Label("Delete", systemImage: "trash")
@@ -95,7 +103,8 @@ struct LibraryView: View {
                 } header: {
                     Text("Exported files")
                 } footer: {
-                    Text("Tap the share icon to send a file, e.g. to your PC. Swipe left to rename or delete. "
+                    Text("Tap the share icon to send a file, e.g. to your PC. Tap a USDZ file to view it in 3D "
+                         + "or AR. Swipe left to rename or delete. "
                          + "Also visible in Files › On My iPhone › Room Scanner › Scans.")
                 }
             }
@@ -107,6 +116,7 @@ struct LibraryView: View {
                 }
             }
             .onAppear { store.refresh() }
+            .quickLookPreview($previewURL)
             .refreshable { store.refresh() }
             .alert("Rename",
                    isPresented: Binding(get: { renameTarget != nil },
@@ -116,9 +126,11 @@ struct LibraryView: View {
                 Button("Cancel", role: .cancel) { renameTarget = nil }
             }
             .fullScreenCover(item: $openedMesh) { mesh in
-                ResultView(mesh: mesh, mode: .library(title: openedScan?.name ?? "Scan",
-                                                      onClose: { openedMesh = nil }))
-                    .environmentObject(store)
+                if let scan = openedScan {
+                    ResultView(mesh: mesh, capture: ScanStore.captureFolder(for: scan.id),
+                               mode: .library(scan: scan, onClose: { openedMesh = nil }))
+                        .environmentObject(store)
+                }
             }
         }
         .confirmationDialog("Delete the raw capture?",

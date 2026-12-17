@@ -1,11 +1,23 @@
 import ARKit
 import Foundation
+import simd
 
-/// The Finish pipeline, run off the main thread: merge the mesh anchors, keep ARKit's mesh with the raw
-/// capture, then color and texture the mesh from the keyframe photos.
+/// Turns a capture into the model, off the main thread:
+/// 1. ARKit's mesh (the "scaffold") from the anchors, stored with the raw capture.
+/// 2. Align: every photo and depth frame is matched to the scaffold (PoseRefiner).
+/// 3. Mesh: the scaffold itself (Standard) or our own fusion of the depth frames (High, Fine).
+/// 4. Photo colors and the texture atlas from the aligned photos.
 enum ScanProcessor {
     /// Progress for the processing overlay: a message and, when known, a fraction 0...1.
     typealias Report = @Sendable (_ message: String, _ fraction: Double?) -> Void
+
+    enum ReprocessError: LocalizedError {
+        case missingCapture
+
+        var errorDescription: String? {
+            "The raw capture of this scan is missing or incomplete, so it can't be processed again."
+        }
+    }
 
     /// Finish: builds ARKit's mesh from the anchors, stores it and the keyframe list in the capture
     /// folder (so the scan can be reprocessed), then processes.
@@ -18,25 +30,98 @@ enum ScanProcessor {
         return run(scaffold: scaffold, keyframes: keyframes, capture: capture, options: options, report: report)
     }
 
-    private static func run(scaffold: CapturedMesh, keyframes: [Keyframe], capture: CaptureFolder,
+    /// Processes a stored capture again, e.g. with another mesh detail.
+    static func reprocess(_ capture: CaptureFolder, options: ProcessingOptions,
+                          report: @escaping Report) throws -> CapturedMesh {
+        report("Loading capture…", nil)
+        guard capture.isComplete else { throw ReprocessError.missingCapture }
+        let scaffold = try capture.loadScaffold()
+        guard !scaffold.isEmpty else { throw ReprocessError.missingCapture }
+        let keyframes = (try? capture.loadKeyframes()) ?? []
+        return run(scaffold: scaffold, keyframes: keyframes, capture: capture, options: options, report: report)
+    }
+
+    private static func run(scaffold: CapturedMesh, keyframes input: [Keyframe], capture: CaptureFolder,
                             options: ProcessingOptions, report: @escaping Report) -> CapturedMesh {
+        var keyframes = input
+        var notes: [String] = []
+        let depthFrames = capture.depthFrames()
+
+        // Align photos and depth frames to ARKit's mesh.
+        var depthCorrections: [simd_float4x4]?
+        if options.alignFrames, let target = PoseRefiner.Target(mesh: scaffold),
+           !keyframes.isEmpty || depthFrames != nil {
+            report("Aligning photos and depth… 0%", 0)
+            let alignment = PoseRefiner.align(keyframes: keyframes, depthFrames: depthFrames, target: target) { f in
+                report("Aligning photos and depth… \(Int(f * 100))%", f)
+            }
+            keyframes = alignment.keyframes
+            depthCorrections = alignment.depthCorrections
+            notes.append(alignmentNote(alignment, keyframes: keyframes.count, depthFrames: depthFrames?.count ?? 0))
+        }
+
+        // The mesh: ARKit's, or fused from the depth frames.
         var mesh = scaffold
-        guard !keyframes.isEmpty else { return mesh }
-
-        report("Loading photos…", nil)
-        guard let views = KeyframeSet(keyframes: keyframes) else { return mesh }
-
-        report("Coloring from photos… 0%", 0)
-        let photo = PhotoColorizer.colorize(mesh, views: views) { fraction in
-            report("Coloring from photos… \(Int(fraction * 100))%", fraction)
+        var fusedMesh = false
+        if options.meshDetail.voxelSize != nil {
+            if let depthFrames, depthFrames.count >= 10 {
+                report("Building detailed mesh… 0%", 0)
+                let fused = FusedMeshBuilder.build(scaffold: scaffold, frames: depthFrames,
+                                                   corrections: depthCorrections, detail: options.meshDetail) { f in
+                    report("Building detailed mesh… \(Int(f * 100))%", f)
+                }
+                if let fused {
+                    mesh = fused.mesh
+                    fusedMesh = true
+                    notes.append(fused.note)
+                } else {
+                    notes.append("The detailed mesh could not be built, so ARKit's mesh is used.")
+                }
+            } else {
+                notes.append("Too few depth frames for a detailed mesh, so ARKit's mesh is used.")
+            }
         }
-        mesh.photoColors = photo?.colors
-
-        report("Building texture… 0%", 0)
-        mesh.textured = TextureAtlasBuilder.build(mesh, views: views, vertexColors: photo?.colors,
-                                                  gains: photo?.gains ?? []) { fraction in
-            report("Building texture… \(Int(fraction * 100))%", fraction)
+        if !fusedMesh {
+            notes.append("ARKit's mesh: \(scaffold.triangleCount.formatted()) triangles.")
         }
+
+        // Colors and texture from the photos.
+        if keyframes.isEmpty {
+            notes.append("No photos were captured, so the model has no colors.")
+        } else {
+            report("Loading photos…", nil)
+            if let views = KeyframeSet(keyframes: keyframes) {
+                report("Coloring from photos… 0%", 0)
+                let photo = PhotoColorizer.colorize(mesh, views: views) { fraction in
+                    report("Coloring from photos… \(Int(fraction * 100))%", fraction)
+                }
+                mesh.photoColors = photo?.colors
+
+                report("Building texture… 0%", 0)
+                mesh.textured = TextureAtlasBuilder.build(mesh, views: views, vertexColors: photo?.colors,
+                                                          gains: photo?.gains ?? []) { fraction in
+                    report("Building texture… \(Int(fraction * 100))%", fraction)
+                }
+                let highRes = keyframes.filter { $0.imageWidth >= 3000 }.count
+                let source = highRes * 2 > keyframes.count ? "12 MP photos" : "video-frame photos"
+                notes.append(mesh.hasTexture
+                             ? "Texture from \(views.count) \(source)."
+                             : "Colors from \(views.count) \(source); no texture could be built.")
+            }
+        }
+        mesh.processingNotes = notes
         return mesh
+    }
+
+    private static func alignmentNote(_ a: PoseRefiner.Alignment, keyframes: Int, depthFrames: Int) -> String {
+        let shift = Int((a.medianShift * 1000).rounded())
+        let before = String(format: "%.1f", a.errorBefore * 1000)
+        let after = String(format: "%.1f", a.errorAfter * 1000)
+        var text = "Aligned \(a.alignedKeyframes) of \(keyframes) photos"
+        if depthFrames > 0 {
+            text += " and \(a.alignedDepthFrames) of \(depthFrames) depth frames"
+        }
+        text += " to ARKit's mesh: typical shift \(shift) mm, mean distance \(before) → \(after) mm."
+        return text
     }
 }

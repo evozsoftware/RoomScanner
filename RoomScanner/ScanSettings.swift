@@ -6,7 +6,7 @@ enum MeshDetail: String, CaseIterable, Identifiable, Sendable {
     case standard
     /// Our own fusion of the raw LiDAR depth frames at 2 cm voxels.
     case high
-    /// Fusion at 1 cm voxels from depth up to 1.5 m (small areas and objects up close).
+    /// Fusion at 1 cm voxels, trusting depth mostly up to 1 m (small areas and objects up close).
     case fine
 
     var id: String { rawValue }
@@ -27,8 +27,8 @@ enum MeshDetail: String, CaseIterable, Identifiable, Sendable {
             return "Rebuilds the mesh from the raw LiDAR depth at 2 cm. Sharper edges, furniture, and objects; "
                 + "Finish takes longer."
         case .fine:
-            return "Rebuilds at 1 cm from depth up to 1.5 m away. For small areas and objects scanned up close; "
-                + "farther surfaces are left out."
+            return "Rebuilds at 1 cm, trusting mostly depth from up to 1 m away. Best for small rooms and objects "
+                + "scanned up close; a large room may be built at 2 cm instead to fit in memory."
         }
     }
 
@@ -41,11 +41,21 @@ enum MeshDetail: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Depth beyond this distance (meters) is not fused.
-    var maxDepth: Float {
+    /// Depth up to this distance (meters) counts fully when fusing; farther depth counts less and less, so
+    /// close-up views win wherever there are some.
+    var fullWeightDepth: Float {
         switch self {
-        case .standard, .high: return 3.5
-        case .fine: return 1.5
+        case .standard, .high: return 1.5
+        case .fine: return 1.0
+        }
+    }
+
+    /// The most triangles the fused mesh keeps after simplification.
+    var triangleBudget: Int {
+        switch self {
+        case .standard: return 0
+        case .high: return 350_000
+        case .fine: return 600_000
         }
     }
 }
