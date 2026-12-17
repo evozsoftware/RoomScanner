@@ -4,6 +4,7 @@ import ModelIO
 enum ExportFormat: String, CaseIterable, Identifiable, Sendable {
     case obj
     case ply
+    case glb
     case usdz
 
     var id: String { rawValue }
@@ -13,6 +14,7 @@ enum ExportFormat: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .obj: return "OBJ (colors + normals)"
         case .ply: return "PLY (binary)"
+        case .glb: return "GLB (glTF binary)"
         case .usdz: return "USDZ"
         }
     }
@@ -64,6 +66,7 @@ enum MeshExporter {
         switch format {
         case .obj: try writeOBJ(mesh, to: url, progress: progress)
         case .ply: try writePLY(mesh, to: url, progress: progress)
+        case .glb: try writeGLB(mesh, to: url, progress: progress)
         case .usdz: try writeUSDZ(mesh, to: url, progress: progress)
         }
         progress(1)
@@ -72,7 +75,7 @@ enum MeshExporter {
 
     // MARK: - File helpers
 
-    private static func openForWriting(_ url: URL) throws -> FileHandle {
+    static func openForWriting(_ url: URL) throws -> FileHandle {
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }
@@ -202,7 +205,7 @@ enum MeshExporter {
     }
 
     @inline(__always)
-    private static func append<T>(_ value: T, to data: inout Data) {
+    static func append<T>(_ value: T, to data: inout Data) {
         var v = value
         withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
     }

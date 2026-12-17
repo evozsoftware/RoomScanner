@@ -14,8 +14,10 @@ struct ContentView: View {
 
 struct ScanView: View {
     @StateObject private var scanner = ScanController()
+    @EnvironmentObject private var store: ScanStore
     @State private var result: CapturedMesh?
     @State private var isProcessing = false
+    @State private var showLibrary = false
 
     var body: some View {
         ZStack {
@@ -46,15 +48,22 @@ struct ScanView: View {
         .fullScreenCover(item: $result) { mesh in
             ResultView(
                 mesh: mesh,
-                onContinue: {
-                    result = nil
-                    scanner.resume()
-                },
-                onNewScan: {
-                    result = nil
-                    scanner.reset()
-                }
+                mode: .afterScan(
+                    onContinue: {
+                        result = nil
+                        scanner.resume()
+                    },
+                    onNewScan: {
+                        result = nil
+                        scanner.reset()
+                    }
+                )
             )
+            .environmentObject(store)
+        }
+        .sheet(isPresented: $showLibrary) {
+            LibraryView()
+                .environmentObject(store)
         }
     }
 
@@ -79,6 +88,11 @@ struct ScanView: View {
             Spacer()
 
             VStack(spacing: 8) {
+                toggleButton(
+                    systemImage: "books.vertical",
+                    isOn: true,
+                    label: "Library"
+                ) { showLibrary = true }
                 toggleButton(
                     systemImage: "square.grid.3x3",
                     isOn: scanner.showWireframe,

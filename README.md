@@ -7,7 +7,8 @@ A personal iOS app for LiDAR 3D room scanning (iPhone Pro, iOS 17+). The app is 
 - Live LiDAR scanning with a mesh wireframe, occlusion, coaching overlay, tracking hints, and chunk/triangle counts
 - The merged world-space mesh is classified by surface type (wall, floor, ceiling, table, seat, window, door)
 - 3D preview with an orbit camera, color by surface type, a hide-ceiling toggle and a wireframe toggle
-- Export to OBJ (vertex colors + normals), binary PLY, or USDZ, saved to `Documents/Scans` (visible in the Files app under *On My iPhone › Room Scanner*) and shareable
+- Export to OBJ (vertex colors + normals), binary PLY, GLB (glTF 2.0), or USDZ, saved to `Documents/Scans` (visible in the Files app under *On My iPhone › Room Scanner*) and shareable
+- Library (books icon on the scan screen): save scans to reopen later, rename or delete them, and share, rename or delete exported files
 
 ## Installing on your iPhone from Windows
 
@@ -47,6 +48,7 @@ Apps signed with a free Apple ID expire after **7 days**. When it stops launchin
 
 - `.obj`: text, `v x y z r g b` vertex colors + `vn` normals, meters, Y-up. Opens in Blender, MeshLab, CloudCompare.
 - `.ply`: binary little-endian, positions + normals + RGB. Best for MeshLab and CloudCompare.
+- `.glb`: glTF 2.0 binary with positions, normals, and vertex colors (COLOR_0). Opens in Blender, three.js, and online glTF viewers.
 - `.usdz`: opens in Quick Look on iOS/macOS. Only offered when the device supports it.
 
 Find them in **Files › On My iPhone › Room Scanner › Scans**, or use the Share button after export.
@@ -70,4 +72,8 @@ Source layout (`RoomScanner/`):
 | `MeshPreview.swift` | SceneKit preview |
 | `ResultView.swift` | Result screen |
 | `MeshExporter.swift` | OBJ / PLY / USDZ writers |
+| `GLBWriter.swift` | GLB (glTF 2.0 binary) writer |
 | `ExportModel.swift` | Runs exports in the background, publishes progress |
+| `MeshArchive.swift` | Binary save format for library scans |
+| `ScanStore.swift` | Saved-scan library + exported file list |
+| `LibraryView.swift` | Library screen |

@@ -1,12 +1,31 @@
 import SwiftUI
 
 struct ResultView: View {
-    let mesh: CapturedMesh
-    let onContinue: () -> Void
-    let onNewScan: () -> Void
+    enum Mode {
+        /// Shown right after a scan: can continue scanning, start over, or save to the library.
+        case afterScan(onContinue: () -> Void, onNewScan: () -> Void)
+        /// Opened from the library (already saved).
+        case library(title: String, onClose: () -> Void)
+    }
 
+    let mesh: CapturedMesh
+    let mode: Mode
+
+    @EnvironmentObject private var store: ScanStore
     @State private var options = MeshPreviewOptions()
     @StateObject private var exporter = ExportModel()
+    @State private var showSaveAlert = false
+    @State private var saveName = ""
+    @State private var savedName: String?
+    @State private var isSaving = false
+    @State private var saveError: String?
+
+    private var title: String {
+        switch mode {
+        case .afterScan: return "Scan Result"
+        case .library(let title, _): return title
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -21,9 +40,23 @@ struct ResultView: View {
                 }
                 panel
             }
-            .navigationTitle("Scan Result")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    switch mode {
+                    case .afterScan:
+                        Button {
+                            saveName = ScanStore.defaultName()
+                            showSaveAlert = true
+                        } label: {
+                            Label(savedName == nil ? "Save" : "Saved", systemImage: savedName == nil ? "tray.and.arrow.down" : "checkmark")
+                        }
+                        .disabled(mesh.isEmpty || isSaving || savedName != nil)
+                    case .library(_, let onClose):
+                        Button("Close", action: onClose)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         ForEach(ExportFormat.available) { format in
@@ -57,6 +90,26 @@ struct ResultView: View {
                 Text(exporter.errorMessage ?? "")
             }
         }
+        .alert("Save to library", isPresented: $showSaveAlert) {
+            TextField("Name", text: $saveName)
+            Button("Save") { save() }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private func save() {
+        guard !isSaving else { return }
+        isSaving = true
+        let name = saveName
+        Task {
+            do {
+                let scan = try await store.save(mesh, name: name)
+                savedName = scan.name
+            } catch {
+                saveError = error.localizedDescription
+            }
+            isSaving = false
+        }
     }
 
     // MARK: - Bottom panel
@@ -64,6 +117,19 @@ struct ResultView: View {
     private var panel: some View {
         VStack(alignment: .leading, spacing: 12) {
             stats
+                .alert("Save failed",
+                       isPresented: Binding(get: { saveError != nil },
+                                            set: { if !$0 { saveError = nil } })) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(saveError ?? "")
+                }
+
+            if let savedName {
+                Label("Saved to library as “\(savedName)”", systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
 
             HStack {
                 Toggle("Colors", isOn: $options.colorBySurface)
@@ -91,20 +157,22 @@ struct ResultView: View {
                 }
             }
 
-            HStack(spacing: 12) {
-                Button(action: onContinue) {
-                    Label("Continue scanning", systemImage: "camera.viewfinder")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
+            if case .afterScan(let onContinue, let onNewScan) = mode {
+                HStack(spacing: 12) {
+                    Button(action: onContinue) {
+                        Label("Continue scanning", systemImage: "camera.viewfinder")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
 
-                Button(role: .destructive, action: onNewScan) {
-                    Label("New scan", systemImage: "plus")
-                        .frame(maxWidth: .infinity)
+                    Button(role: .destructive, action: onNewScan) {
+                        Label("New scan", systemImage: "plus")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
             }
-            .controlSize(.large)
         }
         .padding()
         .background(.bar)

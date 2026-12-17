@@ -17,8 +17,11 @@ Personal iOS LiDAR room-scanning app. It won't be published, only installed on t
 - Heavy work (mesh merge, export) runs off the main thread via `Task.detached`. `CapturedMesh` is a `Sendable` value type.
 - Keep files focused: one responsibility per file (see README table).
 
+## Built so far
+- Scan → result preview → export OBJ / PLY / GLB / USDZ (Documents/Scans)
+- Library: `ScanStore` saves scans to Application Support/ScanLibrary/<uuid>/{scan.json, mesh.bin}; rename/delete scans and exported files
+
 ## Planned features (keep the design open for them)
-- Saved scans library with rename/delete (likely a `ScanStore` over `Documents/Scans`)
 - Apple RoomPlan mode for floor plans and measurements
 - Textured mesh (project camera frames onto the mesh)
 - Measuring tool (tap two points; raycast against the scene mesh)
