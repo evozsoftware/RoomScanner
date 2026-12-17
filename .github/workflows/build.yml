@@ -39,7 +39,10 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build | tee xcodebuild.log | grep -E "error:|warning: .*Sendable|BUILD (SUCCEEDED|FAILED)" || true
-          test -d build/Build/Products/Release-iphoneos/RoomScanner.app
+          # The grep above must not fail the step, so check the result explicitly: a failed build
+          # can still leave a partial .app folder behind.
+          grep -q "BUILD SUCCEEDED" xcodebuild.log
+          test -f build/Build/Products/Release-iphoneos/RoomScanner.app/RoomScanner
 
       - name: Show compile errors
         if: failure()

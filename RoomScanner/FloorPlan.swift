@@ -102,12 +102,21 @@ struct FloorPlan {
         let c = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
         let ax = horizontal(SIMD3<Float>(t.columns.0.x, t.columns.0.y, t.columns.0.z), fallback: SIMD3<Float>(1, 0, 0))
         let az = horizontal(SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z), fallback: SIMD3<Float>(0, 0, 1))
-        let hx = ax * (object.dimensions.x * 0.5)
-        let hz = az * (object.dimensions.z * 0.5)
-        let corners3 = [c - hx - hz, c + hx - hz, c + hx + hz, c - hx + hz]
-        return Item(id: id, name: displayName(String(describing: object.category)),
-                    corners: corners3.map { SIMD2<Float>($0.x, $0.z) },
-                    size: object.dimensions)
+        let hx: SIMD3<Float> = ax * (object.dimensions.x * 0.5)
+        let hz: SIMD3<Float> = az * (object.dimensions.z * 0.5)
+        // One corner per statement: a single array literal of SIMD sums is too slow to type-check.
+        let back: SIMD3<Float> = c - hz
+        let front: SIMD3<Float> = c + hz
+        let c0: SIMD3<Float> = back - hx
+        let c1: SIMD3<Float> = back + hx
+        let c2: SIMD3<Float> = front + hx
+        let c3: SIMD3<Float> = front - hx
+        let corners: [SIMD2<Float>] = [
+            SIMD2<Float>(c0.x, c0.z), SIMD2<Float>(c1.x, c1.z),
+            SIMD2<Float>(c2.x, c2.z), SIMD2<Float>(c3.x, c3.z),
+        ]
+        let name = displayName(String(describing: object.category))
+        return Item(id: id, name: name, corners: corners, size: object.dimensions)
     }
 
     /// The vector flattened onto the floor and normalized.
