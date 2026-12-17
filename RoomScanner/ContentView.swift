@@ -10,6 +10,60 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Capture mode
+
+/// What the Start button captures.
+enum CaptureMode: String, CaseIterable, Identifiable {
+    /// LiDAR mesh with photo colors and texture.
+    case mesh
+    /// Apple RoomPlan: walls, doors, windows and furniture with their sizes.
+    case floorPlan
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .mesh: return "3D scan"
+        case .floorPlan: return "Floor plan"
+        }
+    }
+
+    var explanation: String {
+        switch self {
+        case .mesh:
+            return "Builds a 3D mesh of everything the LiDAR sensor sees and textures it with photos taken "
+                + "while you scan. Use it for a realistic model to view, measure, or export."
+        case .floorPlan:
+            return "Uses Apple RoomPlan to find walls, doors, windows, and furniture. You get a clean floor plan "
+                + "with wall lengths and sizes, plus a simple 3D model of the room."
+        }
+    }
+
+    var steps: [String] {
+        switch self {
+        case .mesh:
+            return [
+                "Stand in the room and tap Start. Nothing is recorded before that.",
+                "Walk slowly along the walls. Point the phone at walls, floor, ceiling, and furniture from 0.5–3 m away.",
+                "The colored overlay shows what is captured. Fill the gaps, then tap Finish.",
+            ]
+        case .floorPlan:
+            return [
+                "Stand near a corner of the room and tap Start.",
+                "Follow the on-screen hints: pan slowly across every wall, door, and window.",
+                "Tap Done when the outline is complete, then open the floor plan.",
+            ]
+        }
+    }
+
+    var startTitle: String {
+        switch self {
+        case .mesh: return "Start 3D scan"
+        case .floorPlan: return "Start floor plan"
+        }
+    }
+}
+
 // MARK: - Scan screen
 
 struct ScanView: View {
@@ -18,37 +72,32 @@ struct ScanView: View {
     @State private var result: CapturedMesh?
     @State private var isProcessing = false
     @State private var showLibrary = false
+    @State private var showHelp = false
+    @State private var showFloorPlan = false
+    @State private var confirmStartOver = false
+    @AppStorage("captureMode") private var captureMode: CaptureMode = .mesh
 
     var body: some View {
         ZStack {
             ARViewContainer(controller: scanner)
                 .ignoresSafeArea()
+                .fullScreenCover(isPresented: $showFloorPlan, onDismiss: { scanner.unsuspend() }) {
+                    FloorPlanFlowView()
+                }
 
             VStack {
                 topBar
                 Spacer()
-                bottomBar
+                if scanner.phase == .ready {
+                    readyCard
+                } else {
+                    controlBar
+                }
             }
             .padding()
 
             if isProcessing {
-                ZStack {
-                    Color.black.opacity(0.45).ignoresSafeArea()
-                    VStack(spacing: 12) {
-                        if let fraction = scanner.processingFraction {
-                            ProgressView(value: fraction)
-                                .frame(width: 220)
-                        } else {
-                            ProgressView()
-                                .controlSize(.large)
-                        }
-                        Text(scanner.processingMessage)
-                            .font(.headline)
-                            .monospacedDigit()
-                    }
-                    .padding(24)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-                }
+                processingOverlay
             }
         }
         .fullScreenCover(item: $result) { mesh in
@@ -73,85 +122,155 @@ struct ScanView: View {
         }
     }
 
+    // MARK: Top
+
     private var topBar: some View {
         HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(scanner.trackingMessage)
-                    .font(.subheadline.weight(.semibold))
-                Text("\(scanner.chunkCount) chunks · \(scanner.triangleCount.formatted()) triangles")
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                Text("\(scanner.keyframeCount) photos for color")
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                if let error = scanner.errorMessage {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
+            if scanner.phase != .ready {
+                statusCard
             }
-            .padding(10)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-
             Spacer()
-
             VStack(spacing: 8) {
-                toggleButton(
-                    systemImage: "books.vertical",
-                    isOn: true,
-                    label: "Library"
-                ) { showLibrary = true }
-                toggleButton(
-                    systemImage: "square.grid.3x3",
-                    isOn: scanner.showWireframe,
-                    label: "Mesh"
-                ) { scanner.showWireframe.toggle() }
-                toggleButton(
-                    systemImage: "cube.transparent",
-                    isOn: scanner.occlusionEnabled,
-                    label: "Occlusion"
-                ) { scanner.occlusionEnabled.toggle() }
+                if scanner.phase == .ready {
+                    iconButton("books.vertical", label: "Library", isOn: true) { showLibrary = true }
+                } else {
+                    iconButton("square.grid.3x3", label: "Overlay", isOn: scanner.showWireframe) {
+                        scanner.showWireframe.toggle()
+                    }
+                    iconButton("cube.transparent", label: "Occlusion", isOn: scanner.occlusionEnabled) {
+                        scanner.occlusionEnabled.toggle()
+                    }
+                }
+                iconButton("questionmark.circle", label: "Help", isOn: true) { showHelp = true }
             }
+        }
+        .sheet(isPresented: $showHelp) {
+            HelpView()
         }
     }
 
-    private var bottomBar: some View {
-        HStack(spacing: 12) {
-            Button {
-                if scanner.isPaused { scanner.resume() } else { scanner.pause() }
-            } label: {
-                Label(scanner.isPaused ? "Resume" : "Pause",
-                      systemImage: scanner.isPaused ? "play.fill" : "pause.fill")
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(scanner.trackingMessage)
+                .font(.subheadline.weight(.semibold))
+            Label("\(scanner.triangleCount.formatted()) triangles", systemImage: "cube")
+            Label("\(scanner.keyframeCount) photos for color", systemImage: "camera")
+            if let error = scanner.errorMessage {
+                Text(error)
+                    .foregroundStyle(.red)
+            }
+        }
+        .font(.caption)
+        .monospacedDigit()
+        .padding(10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    // MARK: Bottom
+
+    private var readyCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("Mode", selection: $captureMode) {
+                ForEach(CaptureMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text(captureMode.explanation)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(captureMode.steps.enumerated()), id: \.offset) { item in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("\(item.offset + 1).")
+                            .font(.footnote.bold())
+                            .monospacedDigit()
+                        Text(item.element)
+                            .font(.footnote)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            if captureMode == .floorPlan && !FloorPlanCapture.isSupported {
+                Text("RoomPlan is not available on this device.")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            Button(action: start) {
+                Label(captureMode.startTitle, systemImage: "record.circle")
                     .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(captureMode == .floorPlan && !FloorPlanCapture.isSupported)
+        }
+        .padding(14)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var controlBar: some View {
+        HStack(spacing: 10) {
+            barButton(scanner.phase == .paused ? "Resume" : "Pause",
+                      systemImage: scanner.phase == .paused ? "play.fill" : "pause.fill") {
+                if scanner.phase == .paused { scanner.resume() } else { scanner.pause() }
             }
             .buttonStyle(.bordered)
 
-            Button(role: .destructive) {
-                scanner.reset()
-            } label: {
-                Label("Reset", systemImage: "arrow.counterclockwise")
-                    .frame(maxWidth: .infinity)
+            barButton("Start over", systemImage: "arrow.counterclockwise", role: .destructive) {
+                confirmStartOver = true
             }
             .buttonStyle(.bordered)
 
-            Button {
+            barButton("Finish", systemImage: "checkmark") {
                 finish()
-            } label: {
-                Label("Finish", systemImage: "checkmark")
-                    .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .disabled(isProcessing)
         }
-        .controlSize(.large)
         .padding(10)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .confirmationDialog("Discard this scan?", isPresented: $confirmStartOver, titleVisibility: .visible) {
+            Button("Discard and start over", role: .destructive) { scanner.reset() }
+            Button("Keep scanning", role: .cancel) {}
+        } message: {
+            Text("The mesh and photos captured so far will be deleted.")
+        }
     }
 
-    private func toggleButton(systemImage: String, isOn: Bool, label: String,
-                              action: @escaping () -> Void) -> some View {
+    private var processingOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.45).ignoresSafeArea()
+            VStack(spacing: 12) {
+                if let fraction = scanner.processingFraction {
+                    ProgressView(value: fraction)
+                        .frame(width: 220)
+                } else {
+                    ProgressView()
+                        .controlSize(.large)
+                }
+                Text(scanner.processingMessage)
+                    .font(.headline)
+                    .monospacedDigit()
+                Text("Merging the mesh, then coloring and texturing it from your photos.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 240)
+            }
+            .padding(24)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
+    // MARK: Helpers
+
+    private func iconButton(_ systemImage: String, label: String, isOn: Bool,
+                            action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 2) {
                 Image(systemName: systemImage)
@@ -159,9 +278,33 @@ struct ScanView: View {
                 Text(label)
                     .font(.caption2)
             }
-            .frame(width: 64, height: 52)
+            .frame(width: 68, height: 52)
             .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+        }
+        .accessibilityLabel(label)
+    }
+
+    private func barButton(_ title: String, systemImage: String, role: ButtonRole? = nil,
+                           action: @escaping () -> Void) -> some View {
+        Button(role: role, action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: systemImage)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+        }
+    }
+
+    private func start() {
+        switch captureMode {
+        case .mesh:
+            scanner.start()
+        case .floorPlan:
+            scanner.suspend()
+            showFloorPlan = true
         }
     }
 

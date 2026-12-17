@@ -14,6 +14,8 @@ Personal iOS LiDAR room-scanning app. It won't be published, only installed on t
 
 ## Code conventions
 - `ScanController` is `@MainActor`. Its ARSessionDelegate methods are `nonisolated` and use `MainActor.assumeIsolated` (the delegate queue is main).
+- Scan phases: `.ready` runs a tracking-only preview (no scene reconstruction, no keyframes); `start()` begins capture; nothing may record before the user taps Start. `suspend()` / `unsuspend()` free the camera for RoomPlan.
+- RoomPlan: `RoomCaptureViewDelegate` requires NSCoding, so its delegate is a `UIViewController` (`FloorPlanCaptureController`).
 - Heavy work (mesh merge, coloring, export) runs off the main thread via `Task.detached`. `CapturedMesh` is a `Sendable` value type.
 - Keyframes: `session(_:didUpdate frame:)` runs at 60 Hz on main, so keep it cheap and never retain the `ARFrame` (only its pixel buffers, handed to `KeyframeRecorder`: own serial queue, one job in flight, drops frames while busy). Images stay in sensor (landscape) orientation; intrinsics refer to the JPEG's full resolution.
 - Projection (ARKit camera looks down −Z, +Y up): `pc = inverse(cameraTransform) * pw`, `z = −pc.z`, `u = fx·pc.x/z + cx`, `v = cy − fy·pc.y/z`, with `fx = K[0][0]`, `fy = K[1][1]`, `cx = K[2][0]`, `cy = K[2][1]` (see `KeyframeSet`).
@@ -26,8 +28,9 @@ Personal iOS LiDAR room-scanning app. It won't be published, only installed on t
 - Library: `ScanStore` saves scans to Application Support/ScanLibrary/<uuid>/{scan.json, mesh.bin, atlas.jpg}; rename/delete scans and exported files (OBJ folders and zips included)
 - Photo vertex colors: keyframes (JPEG + depth) recorded while scanning, per-vertex colors blended from the best views at Finish; color-mode picker (Photo / Surface type / Plain); exports follow the mode; `MeshArchive` v2 stores the colors
 - Photo texture: `TextureAtlasBuilder` picks one keyframe per triangle (smoothed to reduce seams), packs charts into one atlas JPEG (4096² preferred, up to 8192²) with per-photo exposure gains; "Texture" color mode (default); textured GLB (embedded JPEG), OBJ + MTL + JPG (folder + zip), USDZ (falls back to vertex colors if ModelIO doesn't embed the image); `MeshArchive` v3 + atlas.jpg in the library
+- Measuring tool in the result view: tap two points on the scan (SceneKit hit test against the mesh); distance, horizontal, height
+- Explicit Start: the app opens in a ready state with mode picker (3D scan / Floor plan), steps, and Help sheet
+- Floor plan mode (RoomPlan): capture, top-view plan with wall lengths, sizes list, floor area; export USDZ / PNG / JSON to Documents/Scans
 
 ## Planned features (keep the design open for them)
-- Apple RoomPlan mode for floor plans and measurements
-- Measuring tool (tap two points; raycast against the scene mesh)
 - Mesh simplification before export

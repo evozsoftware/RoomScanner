@@ -3,12 +3,22 @@ import Combine
 import RealityKit
 import SwiftUI
 
+/// Where the scan screen is: nothing is captured until the user taps Start.
+enum ScanPhase: Equatable {
+    /// Camera preview with tracking only: no mesh, no photos.
+    case ready
+    /// Building the mesh and taking photos.
+    case scanning
+    /// Session paused; the capture so far is kept.
+    case paused
+}
+
 /// Owns the AR session for the scan screen, tracks the live mesh anchors and picks camera
 /// keyframes for photo coloring.
 @MainActor
 final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
-    @Published private(set) var trackingMessage = "Starting…"
-    @Published private(set) var isPaused = false
+    @Published private(set) var phase: ScanPhase = .ready
+    @Published private(set) var trackingMessage = "Ready"
     @Published private(set) var chunkCount = 0
     @Published private(set) var triangleCount = 0
     @Published private(set) var keyframeCount = 0
@@ -60,27 +70,57 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
 
     // MARK: - Lifecycle
 
+    /// Shows the camera preview (no capture) until `start()`.
     func attach(_ view: ARView) {
         arView = view
         view.session.delegate = self
         applyViewOptions()
         startStatsTimer()
-        runSession(reset: true)
+        runPreview(options: [.resetTracking, .removeExistingAnchors])
+    }
+
+    /// Starts capturing: mesh reconstruction and keyframe photos, from an empty scan.
+    func start() {
+        guard phase == .ready else { return }
+        clearCapture()
+        runScanning(options: [.removeExistingAnchors, .resetSceneReconstruction])
     }
 
     func pause() {
-        guard let arView, !isPaused else { return }
+        guard let arView, phase == .scanning else { return }
         arView.session.pause()
-        isPaused = true
+        phase = .paused
         trackingMessage = "Paused"
     }
 
     func resume() {
-        guard isPaused else { return }
-        runSession(reset: false)
+        guard phase == .paused else { return }
+        runScanning(options: [])
     }
 
+    /// Discards the capture and goes back to the ready state (camera preview, waiting for Start).
     func reset() {
+        clearCapture()
+        runPreview(options: [.resetTracking, .removeExistingAnchors, .resetSceneReconstruction])
+    }
+
+    /// Stops the camera, e.g. while another AR experience (RoomPlan) uses it.
+    func suspend() {
+        guard let arView else { return }
+        if phase == .scanning {
+            phase = .paused
+            trackingMessage = "Paused"
+        }
+        arView.session.pause()
+    }
+
+    /// Restarts the camera after `suspend()`: the preview when ready, otherwise stays paused.
+    func unsuspend() {
+        guard phase == .ready else { return }
+        runPreview(options: [])
+    }
+
+    private func clearCapture() {
         meshAnchors.removeAll()
         recorder.reset()
         lastKeyframe = nil
@@ -88,7 +128,6 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         keyframeCount = 0
         statsDirty = true
         refreshStats()
-        runSession(reset: true)
     }
 
     /// Pauses the session, then merges the mesh anchors and colors them from the keyframes off the
@@ -126,15 +165,27 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         return config
     }
 
-    private func runSession(reset: Bool) {
+    /// Tracking only, for the camera preview before Start.
+    private func makePreviewConfiguration() -> ARWorldTrackingConfiguration {
+        let config = ARWorldTrackingConfiguration()
+        config.environmentTexturing = .none
+        return config
+    }
+
+    private func runPreview(options: ARSession.RunOptions) {
         guard let arView else { return }
-        let options: ARSession.RunOptions = reset
-            ? [.resetTracking, .removeExistingAnchors, .resetSceneReconstruction]
-            : []
-        arView.session.run(makeConfiguration(), options: options)
-        isPaused = false
+        arView.session.run(makePreviewConfiguration(), options: options)
+        phase = .ready
         errorMessage = nil
-        trackingMessage = "Initializing…"
+        trackingMessage = "Ready"
+    }
+
+    private func runScanning(options: ARSession.RunOptions) {
+        guard let arView else { return }
+        arView.session.run(makeConfiguration(), options: options)
+        phase = .scanning
+        errorMessage = nil
+        trackingMessage = "Initializing — move the phone slowly"
     }
 
     private func applyViewOptions() {
@@ -180,7 +231,7 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         let pose = CameraPose(time: frame.timestamp, transform: camera.transform)
         let previous = previousFrame
         previousFrame = pose
-        guard !isPaused, case .normal = camera.trackingState else { return }
+        guard phase == .scanning, case .normal = camera.trackingState else { return }
         guard let blur = keyframeBlur(pose, previous: previous, camera: camera),
               !recorder.isBusy,
               let depth = frame.sceneDepth?.depthMap
@@ -238,6 +289,7 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     // MARK: - Anchor bookkeeping
 
     private func handleAdded(_ anchors: [ARAnchor]) {
+        guard phase != .ready else { return }
         for case let mesh as ARMeshAnchor in anchors {
             meshAnchors[mesh.identifier] = mesh
             statsDirty = true
@@ -252,7 +304,7 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func handleTracking(_ state: ARCamera.TrackingState) {
-        guard !isPaused else { return }
+        guard phase == .scanning else { return }
         trackingMessage = Self.message(for: state)
     }
 
@@ -310,10 +362,14 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     nonisolated func sessionWasInterrupted(_ session: ARSession) {
-        MainActor.assumeIsolated { self.trackingMessage = "Interrupted" }
+        MainActor.assumeIsolated {
+            if self.phase == .scanning { self.trackingMessage = "Interrupted" }
+        }
     }
 
     nonisolated func sessionInterruptionEnded(_ session: ARSession) {
-        MainActor.assumeIsolated { self.trackingMessage = "Resuming…" }
+        MainActor.assumeIsolated {
+            if self.phase == .scanning { self.trackingMessage = "Resuming…" }
+        }
     }
 }

@@ -9,21 +9,45 @@ struct MeshPreviewOptions: Equatable {
     var wireframe = false
 }
 
-/// SceneKit preview of a CapturedMesh with an orbit camera.
+/// SceneKit preview of a CapturedMesh with an orbit camera. With `onTap` set, a tap on the mesh
+/// reports the world-space point (measuring tool); `measurement` is drawn on top of the mesh.
 struct MeshPreview: UIViewRepresentable {
     let mesh: CapturedMesh
     let options: MeshPreviewOptions
+    var measurement = ScanMeasurement()
+    var onTap: ((SIMD3<Float>) -> Void)? = nil
 
     /// Largest texture side used for the preview (the atlas itself may be 8192²).
     static let maxPreviewTextureSize = 4096
 
-    final class Coordinator {
+    @MainActor
+    final class Coordinator: NSObject {
         var meshNode: SCNNode?
         var lastOptions: MeshPreviewOptions?
         var meshID: UUID?
         /// Decoded atlas for `atlasMeshID`, kept so toggles don't decode it again.
         var atlasImage: CGImage?
         var atlasMeshID: UUID?
+        var markerNode: SCNNode?
+        var lastMeasurement: ScanMeasurement?
+        var onTap: ((SIMD3<Float>) -> Void)?
+        weak var tapRecognizer: UITapGestureRecognizer?
+
+        /// Hit-tests the tap against the mesh (both faces, nearest hit) and reports the point.
+        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended, let onTap,
+                  let view = recognizer.view as? SCNView, let meshNode
+            else { return }
+            let options: [SCNHitTestOption: Any] = [
+                .rootNode: meshNode,
+                .backFaceCulling: false,
+                .searchMode: SCNHitTestSearchMode.closest.rawValue,
+                .ignoreHiddenNodes: true,
+            ]
+            guard let hit = view.hitTest(recognizer.location(in: view), options: options).first else { return }
+            let p = hit.worldCoordinates
+            onTap(SIMD3<Float>(Float(p.x), Float(p.y), Float(p.z)))
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -43,8 +67,15 @@ struct MeshPreview: UIViewRepresentable {
         ambient.light?.intensity = 350
         scene.rootNode.addChildNode(ambient)
 
+        let tap = UITapGestureRecognizer(target: context.coordinator,
+                                         action: #selector(Coordinator.handleTap(_:)))
+        view.addGestureRecognizer(tap)
+        context.coordinator.tapRecognizer = tap
+
         configureCamera(in: view)
         rebuildIfNeeded(view: view, coordinator: context.coordinator)
+        updateTapHandling(context.coordinator)
+        updateMarkers(view: view, coordinator: context.coordinator)
         return view
     }
 
@@ -53,6 +84,29 @@ struct MeshPreview: UIViewRepresentable {
             configureCamera(in: view)
         }
         rebuildIfNeeded(view: view, coordinator: context.coordinator)
+        updateTapHandling(context.coordinator)
+        updateMarkers(view: view, coordinator: context.coordinator)
+    }
+
+    // MARK: - Measuring
+
+    private func updateTapHandling(_ coordinator: Coordinator) {
+        coordinator.onTap = onTap
+        coordinator.tapRecognizer?.isEnabled = onTap != nil
+    }
+
+    private func updateMarkers(view: SCNView, coordinator: Coordinator) {
+        guard coordinator.lastMeasurement != measurement else { return }
+        coordinator.lastMeasurement = measurement
+        coordinator.markerNode?.removeFromParentNode()
+        coordinator.markerNode = nil
+        guard !measurement.isEmpty else { return }
+        // Dots scale with the room so they stay visible from the orbit camera.
+        let s = mesh.size
+        let size = min(max(max(s.x, max(s.y, s.z)) * 0.006, 0.012), 0.04)
+        let node = MeasurementMarkers.makeNode(for: measurement, size: size)
+        view.scene?.rootNode.addChildNode(node)
+        coordinator.markerNode = node
     }
 
     // MARK: - Camera

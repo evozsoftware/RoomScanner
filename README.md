@@ -4,12 +4,14 @@ A personal iOS app for LiDAR 3D room scanning (iPhone Pro, iOS 17+). The app is 
 
 ## Features
 
-- Live LiDAR scanning with a mesh wireframe, occlusion, coaching overlay, tracking hints, and chunk/triangle/photo counts
+- The app opens in a **Ready** state (camera preview only, nothing recorded). Pick **3D scan** or **Floor plan**, read the short steps, and tap **Start**. While scanning: live mesh overlay, occlusion, coaching, tracking hints, triangle and photo counts, Pause / Start over (with confirmation) / Finish. A **Help** button explains every mode, toggle, and export format.
 - The merged world-space mesh is classified by surface type (wall, floor, ceiling, table, seat, window, door)
 - **Photo colors:** while you scan, the app keeps up to ~300 camera keyframes (full-resolution photo + LiDAR depth, taken when the phone has moved ~15 cm or turned ~12° and isn't moving fast enough to blur). At Finish it colors every vertex from the best few photos that see it (in view, facing the camera, not hidden behind something according to the depth map). Vertices no photo saw take the color of their neighbors, or gray.
 - **Photo texture:** at Finish the app also builds a texture from the same photos. Every triangle takes the photo that sees it best (all corners in view and not hidden, facing the camera, large on screen, little motion blur); neighboring triangles prefer the same photo so there are fewer seams; brightness and white-balance differences between photos are evened out. The pieces are packed into one atlas image (JPEG, up to 8192 × 8192). Triangles no photo saw get their vertex color.
-- 3D preview with an orbit camera, a color picker (**Texture** / **Photo** / **Surface type** / **Plain**), a hide-ceiling toggle and a wireframe toggle. Texture and photo colors are shown unlit, because the photos already contain the room's lighting.
+- 3D preview with an orbit camera, a color picker (**Texture** / **Photo** / **Surface type** / **Plain**), hide-ceiling and wireframe toggles, and a **Measure** tool. Texture and photo colors are shown unlit, because the photos already contain the room's lighting.
 - Export to OBJ, binary PLY, GLB (glTF 2.0), or USDZ (with the photo texture in Texture mode, see below), saved to `Documents/Scans` (visible in the Files app under *On My iPhone › Room Scanner*) and shareable. Exports use the color mode selected in the preview.
+- **Measure:** in the result view (also for saved scans) turn on **Measure** and tap two points on the scan. It shows the straight-line distance plus the horizontal distance and the height difference. A third tap starts a new measurement. The points sit on the LiDAR mesh, so expect about 1–2 cm of error.
+- **Floor plan (Apple RoomPlan):** a second capture mode. RoomPlan finds walls, doors, windows, and furniture; the app draws a top-view floor plan with wall lengths and lists the floor area, ceiling height, and every size (walls, doors, windows, furniture). Export the 3D model (USDZ), the plan as an image (PNG), and all data (JSON).
 - Library (books icon on the scan screen): save scans (photo colors and texture included) to reopen later, rename or delete them, and share, rename or delete exported files
 
 ## Installing on your iPhone from Windows
@@ -76,9 +78,10 @@ Source layout (`RoomScanner/`):
 | File | Purpose |
 |---|---|
 | `RoomScannerApp.swift` | App entry |
-| `ContentView.swift` | Scan UI, LiDAR-required screen |
+| `ContentView.swift` | Scan screen: ready card (mode, steps, Start), status, controls; LiDAR-required screen |
+| `HelpView.swift` | "How it works" sheet |
 | `ARViewContainer.swift` | RealityKit ARView + coaching overlay |
-| `ScanController.swift` | AR session, mesh anchor tracking, stats, keyframe selection |
+| `ScanController.swift` | AR session phases (ready / scanning / paused), mesh anchor tracking, stats, keyframe selection |
 | `KeyframeRecorder.swift` | Writes keyframes (JPEG + raw depth) to a temp folder on a background queue |
 | `ScanProcessor.swift` | Finish pipeline: merge anchors, color from photos, build the texture |
 | `KeyframeSet.swift` | Keyframe cameras, frustum culling, projection and depth (occlusion) tests |
@@ -90,8 +93,11 @@ Source layout (`RoomScanner/`):
 | `ProgressCounter.swift` | Thread-safe progress for parallel work |
 | `CapturedMesh.swift` | Merged mesh model + extraction from ARMeshAnchors |
 | `MeshColorMode.swift` | Color modes (Texture / Photo / Surface type / Plain) + sRGB helpers |
-| `MeshPreview.swift` | SceneKit preview |
+| `MeshPreview.swift` | SceneKit preview, tap hit test for measuring |
 | `ResultView.swift` | Result screen |
+| `ScanMeasurement.swift` | Measuring tool model: two points, distance, horizontal / height |
+| `MeasurementMarkers.swift` | SceneKit dots and bar for a measurement |
+| `MeasurementBar.swift` | Measuring tool instructions and result in the result panel |
 | `MeshExporter.swift` | Export dispatch + vertex-color OBJ / PLY / USDZ writers |
 | `TexturedExports.swift` | Textured OBJ + MTL + JPG (folder and zip) and textured USDZ |
 | `GLBWriter.swift` | GLB (glTF 2.0 binary) writers, vertex colors or textured |
@@ -99,3 +105,8 @@ Source layout (`RoomScanner/`):
 | `MeshArchive.swift` | Binary save format for library scans (v2 adds photo colors, v3 the textured mesh; older versions still load) |
 | `ScanStore.swift` | Saved-scan library + exported file list |
 | `LibraryView.swift` | Library screen |
+| `FloorPlanCapture.swift` | RoomPlan capture view controller and session state |
+| `FloorPlanFlowView.swift` | Floor plan capture screen (Cancel / Done / open plan) |
+| `FloorPlan.swift` | Top-view geometry and measurements from a RoomPlan `CapturedRoom` |
+| `FloorPlanCanvas.swift` | Draws the floor plan (also for the PNG export) |
+| `FloorPlanResultView.swift` | Floor plan screen: drawing, sizes, export |

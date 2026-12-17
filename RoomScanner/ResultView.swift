@@ -19,11 +19,19 @@ struct ResultView: View {
     @State private var savedName: String?
     @State private var isSaving = false
     @State private var saveError: String?
+    @State private var isMeasuring = false
+    @State private var measurement = ScanMeasurement()
 
     init(mesh: CapturedMesh, mode: Mode) {
         self.mesh = mesh
         self.mode = mode
         _options = State(initialValue: MeshPreviewOptions(colorMode: mesh.defaultColorMode))
+    }
+
+    /// Adds tapped points to the measurement while the measuring tool is on.
+    private var tapHandler: ((SIMD3<Float>) -> Void)? {
+        guard isMeasuring else { return nil }
+        return { point in measurement.add(point) }
     }
 
     private var title: String {
@@ -37,7 +45,7 @@ struct ResultView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 ZStack {
-                    MeshPreview(mesh: mesh, options: options)
+                    MeshPreview(mesh: mesh, options: options, measurement: measurement, onTap: tapHandler)
                     if mesh.isEmpty {
                         Text("No mesh captured yet.\nContinue scanning and move around the room.")
                             .multilineTextAlignment(.center)
@@ -158,9 +166,22 @@ struct ResultView: View {
             HStack {
                 Toggle("Hide ceiling", isOn: $options.hideCeiling)
                 Toggle("Wireframe", isOn: $options.wireframe)
+                Toggle(isOn: $isMeasuring) {
+                    Label("Measure", systemImage: "ruler")
+                }
+                .disabled(mesh.isEmpty)
             }
             .toggleStyle(.button)
             .font(.subheadline)
+            .onChange(of: isMeasuring) { _, isOn in
+                if !isOn { measurement.clear() }
+            }
+
+            if isMeasuring {
+                MeasurementBar(measurement: measurement) {
+                    measurement.clear()
+                }
+            }
 
             if options.colorMode == .surface {
                 legend
