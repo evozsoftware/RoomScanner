@@ -16,18 +16,19 @@ struct SavedScan: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-/// An exported mesh file in Documents/Scans.
+/// An exported mesh file (or textured-OBJ folder) in Documents/Scans.
 struct ExportedFile: Identifiable, Hashable, Sendable {
     let url: URL
     let date: Date
     let byteCount: Int64
+    var isDirectory = false
 
     var id: URL { url }
     var name: String { url.lastPathComponent }
 }
 
-/// Saved scans live in Application Support/ScanLibrary/<uuid>/{scan.json, mesh.bin}.
-/// Exports live in Documents/Scans (visible in the Files app).
+/// Saved scans live in Application Support/ScanLibrary/<uuid>/{scan.json, mesh.bin, atlas.jpg}
+/// (atlas.jpg only for textured scans). Exports live in Documents/Scans (visible in the Files app).
 @MainActor
 final class ScanStore: ObservableObject {
     @Published private(set) var scans: [SavedScan] = []
@@ -36,6 +37,7 @@ final class ScanStore: ObservableObject {
 
     nonisolated private static let metadataName = "scan.json"
     nonisolated private static let meshName = "mesh.bin"
+    nonisolated private static let atlasName = "atlas.jpg"
 
     init() {
         refresh()
@@ -95,12 +97,23 @@ final class ScanStore: ObservableObject {
         else { return [] }
         return urls.compactMap { url -> ExportedFile? in
             let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey])
-            if values?.isDirectory == true { return nil }
+            let isDirectory = values?.isDirectory == true
             return ExportedFile(url: url,
                                 date: values?.contentModificationDate ?? .distantPast,
-                                byteCount: Int64(values?.fileSize ?? 0))
+                                byteCount: isDirectory ? folderSize(url) : Int64(values?.fileSize ?? 0),
+                                isDirectory: isDirectory)
         }
         .sorted { $0.date > $1.date }
+    }
+
+    nonisolated private static func folderSize(_ url: URL) -> Int64 {
+        guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey])
+        else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in enumerator {
+            total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        }
+        return total
     }
 
     // MARK: - Saved scans
@@ -128,6 +141,9 @@ final class ScanStore: ObservableObject {
         try await Task.detached(priority: .userInitiated) {
             let folder = try Self.folder(for: scan.id)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if let textured = mesh.textured {
+                try textured.atlasJPEG.write(to: folder.appendingPathComponent(Self.atlasName), options: .atomic)
+            }
             try mesh.archived().write(to: folder.appendingPathComponent(Self.meshName), options: .atomic)
             try Self.makeEncoder().encode(scan).write(to: folder.appendingPathComponent(Self.metadataName),
                                                       options: .atomic)
@@ -139,9 +155,10 @@ final class ScanStore: ObservableObject {
     func loadMesh(for scan: SavedScan) async throws -> CapturedMesh {
         let id = scan.id
         return try await Task.detached(priority: .userInitiated) {
-            let url = try Self.folder(for: id).appendingPathComponent(Self.meshName)
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
-            return try CapturedMesh.unarchive(data)
+            let folder = try Self.folder(for: id)
+            let data = try Data(contentsOf: folder.appendingPathComponent(Self.meshName), options: .mappedIfSafe)
+            let atlas = try? Data(contentsOf: folder.appendingPathComponent(Self.atlasName))
+            return try CapturedMesh.unarchive(data, atlasJPEG: atlas)
         }.value
     }
 

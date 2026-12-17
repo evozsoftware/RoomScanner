@@ -3,6 +3,8 @@ import simd
 
 /// How the mesh is colored in the preview and in exports.
 enum MeshColorMode: String, CaseIterable, Identifiable, Sendable {
+    /// The photo texture atlas.
+    case texture
     /// Per-vertex colors blended from the camera photos.
     case photo
     /// Colors by ARKit surface classification.
@@ -14,6 +16,7 @@ enum MeshColorMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
+        case .texture: return "Texture"
         case .photo: return "Photo"
         case .surface: return "Surface type"
         case .plain: return "Plain"
@@ -22,7 +25,7 @@ enum MeshColorMode: String, CaseIterable, Identifiable, Sendable {
 
     /// Photo-based modes already contain the room's lighting, so the preview shows them unlit.
     var isPhotographic: Bool {
-        self == .photo
+        self == .photo || self == .texture
     }
 }
 

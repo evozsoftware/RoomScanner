@@ -15,6 +15,8 @@ struct KeyframeCapture: @unchecked Sendable {
     let imageWidth: Int
     let imageHeight: Int
     let timestamp: TimeInterval
+    /// Estimated motion blur in full-resolution pixels.
+    let motionBlur: Float
 }
 
 /// A keyframe on disk: a full-resolution JPEG in sensor (landscape) orientation plus the raw
@@ -32,6 +34,8 @@ struct Keyframe: Identifiable, Sendable {
     let depthWidth: Int
     let depthHeight: Int
     let timestamp: TimeInterval
+    /// Estimated motion blur in full-resolution pixels (camera speed × exposure time).
+    let motionBlur: Float
 
     var position: SIMD3<Float> {
         SIMD3(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
@@ -194,7 +198,8 @@ final class KeyframeRecorder: @unchecked Sendable {
                 imageHeight: height,
                 depthWidth: depthSize.width,
                 depthHeight: depthSize.height,
-                timestamp: capture.timestamp
+                timestamp: capture.timestamp,
+                motionBlur: capture.motionBlur
             )
         } catch {
             try? FileManager.default.removeItem(at: imageURL)

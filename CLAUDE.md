@@ -18,15 +18,16 @@ Personal iOS LiDAR room-scanning app. It won't be published, only installed on t
 - Keyframes: `session(_:didUpdate frame:)` runs at 60 Hz on main, so keep it cheap and never retain the `ARFrame` (only its pixel buffers, handed to `KeyframeRecorder`: own serial queue, one job in flight, drops frames while busy). Images stay in sensor (landscape) orientation; intrinsics refer to the JPEG's full resolution.
 - Projection (ARKit camera looks down −Z, +Y up): `pc = inverse(cameraTransform) * pw`, `z = −pc.z`, `u = fx·pc.x/z + cx`, `v = cy − fy·pc.y/z`, with `fx = K[0][0]`, `fy = K[1][1]`, `cx = K[2][0]`, `cy = K[2][1]` (see `KeyframeSet`).
 - Photo colors are stored as sRGB. glTF COLOR_0 and SceneKit vertex colors are linear: convert with `linearVertexColors(for:)`.
+- `TexturedMesh` UVs use the glTF convention (origin top-left, v down) and go unchanged to glTF and SceneKit. OBJ `vt` and ModelIO/USDZ get `1 − v`.
 - Keep files focused: one responsibility per file (see README table).
 
 ## Built so far
 - Scan → result preview → export OBJ / PLY / GLB / USDZ (Documents/Scans)
-- Library: `ScanStore` saves scans to Application Support/ScanLibrary/<uuid>/{scan.json, mesh.bin}; rename/delete scans and exported files
+- Library: `ScanStore` saves scans to Application Support/ScanLibrary/<uuid>/{scan.json, mesh.bin, atlas.jpg}; rename/delete scans and exported files (OBJ folders and zips included)
 - Photo vertex colors: keyframes (JPEG + depth) recorded while scanning, per-vertex colors blended from the best views at Finish; color-mode picker (Photo / Surface type / Plain); exports follow the mode; `MeshArchive` v2 stores the colors
+- Photo texture: `TextureAtlasBuilder` picks one keyframe per triangle (smoothed to reduce seams), packs charts into one atlas JPEG (4096² preferred, up to 8192²) with per-photo exposure gains; "Texture" color mode (default); textured GLB (embedded JPEG), OBJ + MTL + JPG (folder + zip), USDZ (falls back to vertex colors if ModelIO doesn't embed the image); `MeshArchive` v3 + atlas.jpg in the library
 
 ## Planned features (keep the design open for them)
 - Apple RoomPlan mode for floor plans and measurements
-- Textured mesh (project camera frames onto the mesh)
 - Measuring tool (tap two points; raycast against the scene mesh)
 - Mesh simplification before export

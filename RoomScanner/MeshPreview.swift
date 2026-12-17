@@ -1,3 +1,4 @@
+import ImageIO
 import SceneKit
 import SwiftUI
 import UIKit
@@ -13,10 +14,16 @@ struct MeshPreview: UIViewRepresentable {
     let mesh: CapturedMesh
     let options: MeshPreviewOptions
 
+    /// Largest texture side used for the preview (the atlas itself may be 8192²).
+    static let maxPreviewTextureSize = 4096
+
     final class Coordinator {
         var meshNode: SCNNode?
         var lastOptions: MeshPreviewOptions?
         var meshID: UUID?
+        /// Decoded atlas for `atlasMeshID`, kept so toggles don't decode it again.
+        var atlasImage: CGImage?
+        var atlasMeshID: UUID?
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -85,7 +92,18 @@ struct MeshPreview: UIViewRepresentable {
         coordinator.meshID = mesh.id
         coordinator.lastOptions = options
 
-        guard !mesh.isEmpty, let geometry = Self.makeGeometry(mesh: mesh, options: options) else { return }
+        guard !mesh.isEmpty else { return }
+        let geometry: SCNGeometry?
+        if options.colorMode == .texture, let textured = mesh.textured {
+            if coordinator.atlasMeshID != mesh.id {
+                coordinator.atlasImage = Self.previewImage(textured.atlasJPEG)
+                coordinator.atlasMeshID = mesh.id
+            }
+            geometry = Self.makeTexturedGeometry(textured, atlas: coordinator.atlasImage, options: options)
+        } else {
+            geometry = Self.makeGeometry(mesh: mesh, options: options)
+        }
+        guard let geometry else { return }
         let node = SCNNode(geometry: geometry)
         view.scene?.rootNode.addChildNode(node)
         coordinator.meshNode = node
@@ -96,37 +114,19 @@ struct MeshPreview: UIViewRepresentable {
         let indices = mesh.indices(excluding: excluded)
         guard !indices.isEmpty else { return nil }
 
-        let stride = MemoryLayout<SIMD3<Float>>.stride
         let vertexData = mesh.vertices.withUnsafeBufferPointer { Data(buffer: $0) }
         let normalData = mesh.normals.withUnsafeBufferPointer { Data(buffer: $0) }
         // SceneKit treats vertex colors as linear, so sRGB photo colors are converted first.
         let colors = mesh.linearVertexColors(for: options.colorMode)
         let colorData = colors.withUnsafeBufferPointer { Data(buffer: $0) }
 
-        func source(_ data: Data, _ semantic: SCNGeometrySource.Semantic) -> SCNGeometrySource {
-            SCNGeometrySource(
-                data: data,
-                semantic: semantic,
-                vectorCount: mesh.vertexCount,
-                usesFloatComponents: true,
-                componentsPerVector: 3,
-                bytesPerComponent: MemoryLayout<Float>.size,
-                dataOffset: 0,
-                dataStride: stride
-            )
-        }
-
-        let indexData = indices.withUnsafeBufferPointer { Data(buffer: $0) }
-        let element = SCNGeometryElement(
-            data: indexData,
-            primitiveType: .triangles,
-            primitiveCount: indices.count / 3,
-            bytesPerIndex: MemoryLayout<UInt32>.size
-        )
-
         let geometry = SCNGeometry(
-            sources: [source(vertexData, .vertex), source(normalData, .normal), source(colorData, .color)],
-            elements: [element]
+            sources: [
+                floatSource(vertexData, .vertex, count: mesh.vertexCount, components: 3),
+                floatSource(normalData, .normal, count: mesh.vertexCount, components: 3),
+                floatSource(colorData, .color, count: mesh.vertexCount, components: 3),
+            ],
+            elements: [triangles(indices)]
         )
 
         let material = SCNMaterial()
@@ -137,5 +137,83 @@ struct MeshPreview: UIViewRepresentable {
         material.fillMode = options.wireframe ? .lines : .fill
         geometry.materials = [material]
         return geometry
+    }
+
+    /// The textured mesh with the atlas as an unlit diffuse texture. The UVs (origin top-left, v down)
+    /// are passed to SceneKit unchanged.
+    static func makeTexturedGeometry(_ textured: TexturedMesh, atlas: CGImage?,
+                                     options: MeshPreviewOptions) -> SCNGeometry? {
+        let excluded: Set<SurfaceType> = options.hideCeiling ? [.ceiling] : []
+        let indices = textured.indices(excluding: excluded)
+        guard !indices.isEmpty else { return nil }
+
+        let count = textured.vertexCount
+        let positionData = textured.positions.withUnsafeBufferPointer { Data(buffer: $0) }
+        let normalData = textured.normals.withUnsafeBufferPointer { Data(buffer: $0) }
+        let uvData = textured.uvs.withUnsafeBufferPointer { Data(buffer: $0) }
+
+        let geometry = SCNGeometry(
+            sources: [
+                floatSource(positionData, .vertex, count: count, components: 3),
+                floatSource(normalData, .normal, count: count, components: 3),
+                floatSource(uvData, .texcoord, count: count, components: 2),
+            ],
+            elements: [triangles(indices)]
+        )
+
+        let material = SCNMaterial()
+        material.lightingModel = .constant
+        material.isDoubleSided = true
+        if let atlas {
+            material.diffuse.contents = atlas
+        } else {
+            material.diffuse.contents = UIColor.gray
+        }
+        material.diffuse.minificationFilter = .linear
+        material.diffuse.magnificationFilter = .linear
+        material.diffuse.mipFilter = .linear
+        material.diffuse.wrapS = .clamp
+        material.diffuse.wrapT = .clamp
+        material.fillMode = options.wireframe ? .lines : .fill
+        geometry.materials = [material]
+        return geometry
+    }
+
+    /// Float vector source; SIMD3<Float> and SIMD2<Float> arrays are passed with their padded stride.
+    private static func floatSource(_ data: Data, _ semantic: SCNGeometrySource.Semantic,
+                                    count: Int, components: Int) -> SCNGeometrySource {
+        let stride = components == 2 ? MemoryLayout<SIMD2<Float>>.stride : MemoryLayout<SIMD3<Float>>.stride
+        return SCNGeometrySource(
+            data: data,
+            semantic: semantic,
+            vectorCount: count,
+            usesFloatComponents: true,
+            componentsPerVector: components,
+            bytesPerComponent: MemoryLayout<Float>.size,
+            dataOffset: 0,
+            dataStride: stride
+        )
+    }
+
+    private static func triangles(_ indices: [UInt32]) -> SCNGeometryElement {
+        let indexData = indices.withUnsafeBufferPointer { Data(buffer: $0) }
+        return SCNGeometryElement(
+            data: indexData,
+            primitiveType: .triangles,
+            primitiveCount: indices.count / 3,
+            bytesPerIndex: MemoryLayout<UInt32>.size
+        )
+    }
+
+    /// Decodes the atlas JPEG, downsampled to at most `maxPreviewTextureSize` on a side.
+    static func previewImage(_ jpeg: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPreviewTextureSize,
+            kCGImageSourceCreateThumbnailWithTransform: false,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }

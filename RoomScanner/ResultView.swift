@@ -44,6 +44,13 @@ struct ResultView: View {
                             .foregroundStyle(.white.opacity(0.8))
                     }
                 }
+                .alert("Export note",
+                       isPresented: Binding(get: { exporter.notice != nil },
+                                            set: { if !$0 { exporter.notice = nil } })) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(exporter.notice ?? "")
+                }
                 panel
             }
             .navigationTitle(title)
@@ -67,7 +74,7 @@ struct ResultView: View {
                     Menu {
                         Section("Colors: \(options.colorMode.title)") {
                             ForEach(ExportFormat.available) { format in
-                                Button(format.title) {
+                                Button(format.title(for: options.colorMode)) {
                                     exporter.export(mesh, format: format, colorMode: options.colorMode)
                                 }
                             }
@@ -161,7 +168,7 @@ struct ResultView: View {
 
             if let url = exporter.lastExport {
                 HStack {
-                    Image(systemName: "doc")
+                    Image(systemName: url.pathExtension.lowercased() == "zip" ? "doc.zipper" : "doc")
                     Text(url.lastPathComponent)
                         .font(.caption)
                         .lineLimit(1)
@@ -199,6 +206,10 @@ struct ResultView: View {
         return VStack(alignment: .leading, spacing: 2) {
             Text("\(mesh.vertexCount.formatted()) vertices · \(mesh.triangleCount.formatted()) triangles")
             Text(String(format: "W %.2f m × D %.2f m × H %.2f m", s.x, s.z, s.y))
+            if let textured = mesh.textured {
+                let bytes = ByteCountFormatter.string(fromByteCount: Int64(textured.atlasJPEG.count), countStyle: .file)
+                Text("Texture \(textured.atlasWidth) × \(textured.atlasHeight) px · \(bytes)")
+            }
         }
         .font(.footnote)
         .monospacedDigit()

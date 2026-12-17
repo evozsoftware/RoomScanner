@@ -1,13 +1,22 @@
 import Foundation
 import simd
 
+/// Photo colors per vertex plus the exposure gains that were applied to each keyframe.
+struct PhotoColorResult: Sendable {
+    /// sRGB 0...1, one per vertex.
+    let colors: [SIMD3<Float>]
+    /// Per-keyframe RGB gains (indexed like the KeyframeSet), reused for the texture atlas.
+    let gains: [SIMD3<Float>]
+}
+
 /// Per-vertex colors blended from the camera keyframes.
 ///
 /// Pass 1 (geometry and depth maps only) picks, for every vertex, the best few keyframes that see it:
 /// inside the image, in front of the camera, facing it, and agreeing with the LiDAR depth (not occluded).
 /// Pass 2 decodes each keyframe once, downsampled, and samples the vertices that chose it.
-/// Pass 3 blends the samples, weighted by facing / distance, and fills vertices no photo saw from
-/// their neighbors.
+/// Pass 3 evens out exposure between photos (gains solved from vertices seen in several of them),
+/// blends the samples weighted by facing / distance × sharpness, and fills vertices no photo saw
+/// from their neighbors.
 enum PhotoColorizer {
     static let viewsPerVertex = 3
     static let thumbnailSize = 640
@@ -17,9 +26,9 @@ enum PhotoColorizer {
     static let minRelativeWeight: Float = 0.5
     static let gapColor = SIMD3<Float>(repeating: 0.5)
 
-    /// sRGB colors (0...1), one per vertex, or nil if no vertex is visible in any keyframe.
+    /// Nil if no vertex is visible in any keyframe.
     static func colorize(_ mesh: CapturedMesh, views: KeyframeSet,
-                         progress: @escaping @Sendable (Double) -> Void) -> [SIMD3<Float>]? {
+                         progress: @escaping @Sendable (Double) -> Void) -> PhotoColorResult? {
         let vertexCount = mesh.vertexCount
         let viewCount = views.count
         guard vertexCount > 0, viewCount > 0 else { return nil }
@@ -44,6 +53,7 @@ enum PhotoColorizer {
         let chunks = mesh.processingChunks
         let positions = mesh.vertices
         let normals = mesh.normals
+        let sharpness: [Float] = views.keyframes.map { 1 / (1 + max(0, $0.motionBlur) / 4) }
         let pass1 = ProgressCounter(total: chunks.count, from: 0, to: 0.5, report: progress)
         DispatchQueue.concurrentPerform(iterations: chunks.count) { c in
             let chunk = chunks[c]
@@ -53,7 +63,8 @@ enum PhotoColorizer {
             if !candidates.isEmpty {
                 for v in chunk.vertexRange {
                     selectViews(vertex: v, position: positions[v], normal: normals[v], candidates: candidates,
-                                views: views, slotView: slotView, slotWeight: slotWeight, slotPixel: slotPixel)
+                                views: views, sharpness: sharpness,
+                                slotView: slotView, slotWeight: slotWeight, slotPixel: slotPixel)
                 }
             }
             pass1.advance()
@@ -103,7 +114,21 @@ enum PhotoColorizer {
             }
         }
 
-        // Pass 3: blend.
+        // Pass 3: exposure gains, then blend.
+        var solver = ExposureGainSolver(keyframeCount: viewCount)
+        for v in stride(from: 0, to: vertexCount, by: 2) {
+            let base = v * viewsPerVertex
+            guard slotView[base] >= 0, slotWeight[base] > 0 else { continue }
+            for j in 1..<viewsPerVertex {
+                let s = base + j
+                if slotView[s] >= 0, slotWeight[s] > 0 {
+                    solver.add(Int(slotView[base]), slotColor[base], Int(slotView[s]), slotColor[s])
+                }
+            }
+        }
+        let gains = solver.solve()
+        let white = SIMD3<Float>(repeating: 1)
+
         var colors = [SIMD3<Float>](repeating: gapColor, count: vertexCount)
         var known = [Bool](repeating: false, count: vertexCount)
         var coloredCount = 0
@@ -114,7 +139,7 @@ enum PhotoColorizer {
                 let s = v * viewsPerVertex + j
                 let w = slotWeight[s]
                 if slotView[s] >= 0, w > 0 {
-                    sum += slotColor[s] * w
+                    sum += simd_min(slotColor[s] * gains[Int(slotView[s])], white) * w
                     total += w
                 }
             }
@@ -128,13 +153,13 @@ enum PhotoColorizer {
 
         fillGaps(colors: &colors, known: &known, indices: mesh.indices)
         progress(1)
-        return colors
+        return PhotoColorResult(colors: colors, gains: gains)
     }
 
-    /// Keeps the best `viewsPerVertex` keyframes for one vertex, scored by facing / distance.
+    /// Keeps the best `viewsPerVertex` keyframes for one vertex, scored by facing / distance × sharpness.
     @inline(__always)
     private static func selectViews(vertex v: Int, position p: SIMD3<Float>, normal n: SIMD3<Float>,
-                                    candidates: [Int], views: KeyframeSet,
+                                    candidates: [Int], views: KeyframeSet, sharpness: [Float],
                                     slotView: UnsafeMutableBufferPointer<Int32>,
                                     slotWeight: UnsafeMutableBufferPointer<Float>,
                                     slotPixel: UnsafeMutableBufferPointer<SIMD2<Float>>) {
@@ -149,7 +174,7 @@ enum PhotoColorizer {
             let facing = simd_dot(n, toCamera) / distance
             if facing < minFacing { continue }
             guard let q = views.visiblePixel(p, view: k, margin: 2) else { continue }
-            let w = facing / distance
+            let w = facing / distance * sharpness[k]
             let pixel = SIMD2<Float>(q.x, q.y)
             if w > w0 {
                 w2 = w1; k2 = k1; q2 = q1

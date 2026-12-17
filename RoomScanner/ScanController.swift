@@ -181,7 +181,7 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         let previous = previousFrame
         previousFrame = pose
         guard !isPaused, case .normal = camera.trackingState else { return }
-        guard isKeyframeDue(pose, previous: previous, camera: camera),
+        guard let blur = keyframeBlur(pose, previous: previous, camera: camera),
               !recorder.isBusy,
               let depth = frame.sceneDepth?.depthMap
         else { return }
@@ -193,35 +193,38 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
             intrinsics: camera.intrinsics,
             imageWidth: Int(camera.imageResolution.width),
             imageHeight: Int(camera.imageResolution.height),
-            timestamp: frame.timestamp
+            timestamp: frame.timestamp,
+            motionBlur: blur
         )
         if recorder.submit(capture) {
             lastKeyframe = pose
         }
     }
 
-    /// At least 0.4 s and 15 cm or 12° from the last keyframe (all three grow once there are more than
-    /// 150, to stay near the cap), and no strong motion blur.
-    private func isKeyframeDue(_ pose: CameraPose, previous: CameraPose?, camera: ARCamera) -> Bool {
+    /// A keyframe is due at least 0.4 s and 15 cm or 12° after the last one (all three grow once there
+    /// are more than 150, to stay near the cap) when the photo won't be strongly motion-blurred.
+    /// Returns the estimated blur in pixels when it is due, nil otherwise.
+    private func keyframeBlur(_ pose: CameraPose, previous: CameraPose?, camera: ARCamera) -> Float? {
         let scale = 1 + max(0, Float(recorder.count) - 150) / 150
         var waited = TimeInterval.infinity
         if let last = lastKeyframe {
             waited = pose.time - last.time
-            guard waited >= 0.4 * Double(scale) else { return false }
+            guard waited >= 0.4 * Double(scale) else { return nil }
             let moved = simd_distance(pose.position, last.position)
             let turned = Self.angle(pose.forward, last.forward)
-            guard moved >= 0.15 * scale || turned >= Self.radians(12) * scale else { return false }
+            guard moved >= 0.15 * scale || turned >= Self.radians(12) * scale else { return nil }
         }
+        var blur: Float = 0
         if let previous, pose.time > previous.time {
             // Blur estimate in pixels: camera rotation plus translation (seen from ~2 m) during the exposure.
             let dt = Float(pose.time - previous.time)
             let angularSpeed = Self.angle(pose.forward, previous.forward) / dt
             let linearSpeed = simd_distance(pose.position, previous.position) / dt
-            let blur = (angularSpeed + linearSpeed / 2) * Float(camera.exposureDuration) * camera.intrinsics[0][0]
+            blur = (angularSpeed + linearSpeed / 2) * Float(camera.exposureDuration) * camera.intrinsics[0][0]
             let limit: Float = waited > 2 ? 24 : 8
-            guard blur <= limit else { return false }
+            guard blur <= limit else { return nil }
         }
-        return true
+        return blur
     }
 
     private static func angle(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {

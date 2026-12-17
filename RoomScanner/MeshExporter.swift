@@ -19,6 +19,17 @@ enum ExportFormat: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Menu title for exporting in the given color mode.
+    func title(for colorMode: MeshColorMode) -> String {
+        guard colorMode == .texture else { return title }
+        switch self {
+        case .obj: return "OBJ + MTL + JPG (zip)"
+        case .ply: return "PLY (photo vertex colors)"
+        case .glb: return "GLB (textured)"
+        case .usdz: return "USDZ (textured)"
+        }
+    }
+
     /// Formats this device can produce.
     static var available: [ExportFormat] {
         allCases.filter { $0 != .usdz || MDLAsset.canExportFileExtension("usdz") }
@@ -39,6 +50,13 @@ enum MeshExportError: LocalizedError {
     }
 }
 
+/// What an export produced: the file to share and, when the result differs from what was asked
+/// for, a note for the user.
+struct ExportResult: Sendable {
+    let url: URL
+    let note: String?
+}
+
 /// Writes CapturedMesh to disk. All methods are synchronous; call them off the main thread.
 enum MeshExporter {
     typealias Progress = @Sendable (Double) -> Void
@@ -51,20 +69,31 @@ enum MeshExporter {
         return dir
     }
 
-    static func makeFileURL(for format: ExportFormat, date: Date = Date()) throws -> URL {
+    /// "RoomScan-yyyyMMdd-HHmmss"
+    static func baseName(for date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let name = "RoomScan-\(formatter.string(from: date)).\(format.fileExtension)"
-        return try scansDirectory().appendingPathComponent(name)
+        return "RoomScan-\(formatter.string(from: date))"
     }
 
-    /// Writes the mesh with the vertex colors of `colorMode`.
+    static func makeFileURL(for format: ExportFormat, date: Date = Date()) throws -> URL {
+        try scansDirectory().appendingPathComponent("\(baseName(for: date)).\(format.fileExtension)")
+    }
+
+    /// Writes the mesh in `colorMode`: the photo texture for `.texture` (GLB, OBJ + MTL + JPG, USDZ;
+    /// PLY gets the photo vertex colors), otherwise that mode's vertex colors.
     static func export(_ mesh: CapturedMesh, format: ExportFormat, colorMode: MeshColorMode,
-                       progress: @escaping Progress) throws -> URL {
+                       progress: @escaping Progress) throws -> ExportResult {
         guard !mesh.isEmpty else { throw MeshExportError.emptyMesh }
-        let url = try makeFileURL(for: format)
+        let date = Date()
         progress(0)
+        if colorMode == .texture, let textured = mesh.textured, format != .ply {
+            let result = try exportTextured(mesh, textured, format: format, date: date, progress: progress)
+            progress(1)
+            return result
+        }
+        let url = try makeFileURL(for: format, date: date)
         switch format {
         case .obj: try writeOBJ(mesh, colorMode: colorMode, to: url, progress: progress)
         case .ply: try writePLY(mesh, colorMode: colorMode, to: url, progress: progress)
@@ -72,7 +101,33 @@ enum MeshExporter {
         case .usdz: try writeUSDZ(mesh, colorMode: colorMode, to: url, progress: progress)
         }
         progress(1)
-        return url
+        return ExportResult(url: url, note: nil)
+    }
+
+    private static func exportTextured(_ mesh: CapturedMesh, _ textured: TexturedMesh, format: ExportFormat,
+                                       date: Date, progress: @escaping Progress) throws -> ExportResult {
+        switch format {
+        case .obj:
+            let zip = try writeTexturedOBJ(textured, baseName: baseName(for: date), progress: progress)
+            return ExportResult(url: zip, note: nil)
+        case .glb:
+            let url = try makeFileURL(for: .glb, date: date)
+            try writeTexturedGLB(textured, to: url, progress: progress)
+            return ExportResult(url: url, note: nil)
+        case .usdz:
+            let url = try makeFileURL(for: .usdz, date: date)
+            if try writeTexturedUSDZ(textured, to: url, progress: progress) {
+                return ExportResult(url: url, note: nil)
+            }
+            // ModelIO did not put the image into the package: write photo vertex colors instead.
+            try writeUSDZ(mesh, colorMode: .photo, to: url, progress: progress)
+            return ExportResult(url: url, note: "iOS did not embed the texture image in the USDZ file, so it was "
+                                + "exported with photo vertex colors instead. Use GLB or OBJ for the full texture.")
+        case .ply:
+            let url = try makeFileURL(for: .ply, date: date)
+            try writePLY(mesh, colorMode: .photo, to: url, progress: progress)
+            return ExportResult(url: url, note: nil)
+        }
     }
 
     // MARK: - File helpers

@@ -148,7 +148,7 @@ struct LibraryView: View {
 
     private func fileRow(_ file: ExportedFile) -> some View {
         HStack {
-            Image(systemName: "doc")
+            Image(systemName: file.isDirectory ? "folder" : (file.url.pathExtension.lowercased() == "zip" ? "doc.zipper" : "doc"))
                 .foregroundStyle(.secondary)
                 .frame(width: 36)
             VStack(alignment: .leading, spacing: 2) {

@@ -64,7 +64,13 @@ struct RGBAImage {
 
     /// Bilinear sample at continuous pixel coordinates (pixel centers at +0.5), sRGB 0...1.
     func sample(x: Float, y: Float) -> SIMD3<Float> {
-        guard x.isFinite, y.isFinite else { return SIMD3<Float>(repeating: 0.5) }
+        sample255(x: x, y: y) / 255
+    }
+
+    /// Bilinear sample at continuous pixel coordinates (pixel centers at +0.5), sRGB 0...255.
+    /// Coordinates outside the image are clamped to its edge.
+    func sample255(x: Float, y: Float) -> SIMD3<Float> {
+        guard x.isFinite, y.isFinite else { return SIMD3<Float>(repeating: 128) }
         let fx = min(max(x - 0.5, 0), Float(width - 1))
         let fy = min(max(y - 0.5, 0), Float(height - 1))
         let x0 = Int(fx)
@@ -75,6 +81,6 @@ struct RGBAImage {
         let ty = fy - Float(y0)
         let top = pixel(x0, y0) + (pixel(x1, y0) - pixel(x0, y0)) * tx
         let bottom = pixel(x0, y1) + (pixel(x1, y1) - pixel(x0, y1)) * tx
-        return (top + (bottom - top) * ty) / 255
+        return top + (bottom - top) * ty
     }
 }

@@ -1,8 +1,8 @@
 import ARKit
 import Foundation
 
-/// The Finish pipeline, run off the main thread: merge the mesh anchors, then color the mesh
-/// from the keyframe photos.
+/// The Finish pipeline, run off the main thread: merge the mesh anchors, color the mesh from the
+/// keyframe photos, then build the photo texture atlas.
 enum ScanProcessor {
     /// Progress for the processing overlay: a message and, when known, a fraction 0...1.
     typealias Report = @Sendable (_ message: String, _ fraction: Double?) -> Void
@@ -15,8 +15,15 @@ enum ScanProcessor {
         guard let views = KeyframeSet(keyframes: keyframes) else { return mesh }
 
         report("Coloring from photos… 0%", 0)
-        mesh.photoColors = PhotoColorizer.colorize(mesh, views: views) { fraction in
+        let photo = PhotoColorizer.colorize(mesh, views: views) { fraction in
             report("Coloring from photos… \(Int(fraction * 100))%", fraction)
+        }
+        mesh.photoColors = photo?.colors
+
+        report("Building texture… 0%", 0)
+        mesh.textured = TextureAtlasBuilder.build(mesh, views: views, vertexColors: photo?.colors,
+                                                  gains: photo?.gains ?? []) { fraction in
+            report("Building texture… \(Int(fraction * 100))%", fraction)
         }
         return mesh
     }

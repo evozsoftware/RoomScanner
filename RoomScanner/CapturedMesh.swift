@@ -69,6 +69,8 @@ struct CapturedMesh: Identifiable, Sendable {
     /// Per-anchor vertex/face ranges and bounds from the merge, used to cull work per chunk.
     /// Empty for scans loaded from the library.
     var chunks: [MeshChunk] = []
+    /// The photo-textured version of the mesh. Nil when no texture could be built.
+    var textured: TexturedMesh? = nil
 
     var vertexCount: Int { vertices.count }
     var triangleCount: Int { indices.count / 3 }
@@ -82,16 +84,26 @@ struct CapturedMesh: Identifiable, Sendable {
 
     var hasPhotoColors: Bool { photoColors?.count == vertices.count }
 
+    var hasTexture: Bool { textured != nil }
+
     var availableColorModes: [MeshColorMode] {
-        hasPhotoColors ? [.photo, .surface, .plain] : [.surface, .plain]
+        var modes: [MeshColorMode] = []
+        if hasTexture { modes.append(.texture) }
+        if hasPhotoColors { modes.append(.photo) }
+        modes.append(contentsOf: [.surface, .plain])
+        return modes
     }
 
-    var defaultColorMode: MeshColorMode { hasPhotoColors ? .photo : .surface }
+    var defaultColorMode: MeshColorMode {
+        if hasTexture { return .texture }
+        return hasPhotoColors ? .photo : .surface
+    }
 
     /// Display colors, one per vertex. Photo colors are sRGB; the surface palette is used as-is.
+    /// Texture mode falls back to the photo colors where only vertex colors fit (PLY).
     func vertexColors(for mode: MeshColorMode) -> [SIMD3<Float>] {
         switch mode {
-        case .photo:
+        case .texture, .photo:
             if let photoColors, photoColors.count == vertices.count { return photoColors }
             return vertexClasses.map { $0.color }
         case .surface:
@@ -105,7 +117,7 @@ struct CapturedMesh: Identifiable, Sendable {
     /// photo colors are converted from sRGB, the surface palette is used as-is.
     func linearVertexColors(for mode: MeshColorMode) -> [SIMD3<Float>] {
         let colors = vertexColors(for: mode)
-        return mode == .photo && hasPhotoColors ? ColorMath.srgbToLinear(colors) : colors
+        return mode.isPhotographic && hasPhotoColors ? ColorMath.srgbToLinear(colors) : colors
     }
 
     /// The anchor chunks, or the whole mesh as one chunk when they are not known.
