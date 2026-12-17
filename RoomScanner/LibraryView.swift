@@ -26,7 +26,7 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Saved scans") {
+                Section {
                     if store.scans.isEmpty {
                         Text("No saved scans. After a scan, tap Save on the result screen.")
                             .font(.footnote)
@@ -58,6 +58,11 @@ struct LibraryView: View {
                             }
                         }
                     }
+                } header: {
+                    Text("Saved scans")
+                } footer: {
+                    Text("Tap a scan to open it with its colors and texture, measure, or export again. "
+                         + "Swipe left or press and hold to rename or delete.")
                 }
 
                 Section {
@@ -83,7 +88,8 @@ struct LibraryView: View {
                 } header: {
                     Text("Exported files")
                 } footer: {
-                    Text("Also visible in Files › On My iPhone › Room Scanner › Scans.")
+                    Text("Tap the share icon to send a file, e.g. to your PC. Swipe left to rename or delete. "
+                         + "Also visible in Files › On My iPhone › Room Scanner › Scans.")
                 }
             }
             .navigationTitle("Library")

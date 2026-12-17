@@ -30,6 +30,27 @@ enum ExportFormat: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// What the format is good for, shown in the export sheet.
+    func purpose(for colorMode: MeshColorMode) -> String {
+        let textured = colorMode == .texture
+        switch self {
+        case .glb:
+            return textured
+                ? "Best choice: one file with the texture inside. Opens in Windows 3D Viewer, Blender, and web viewers."
+                : "One file with colors. Opens in Windows 3D Viewer, Blender, and web viewers."
+        case .obj:
+            return textured
+                ? "Zip with .obj, .mtl, and .jpg for Blender, MeshLab, and most 3D apps. Unzip it and keep the files together."
+                : "Classic format for Blender and MeshLab. Colors are stored per vertex; some apps ignore them."
+        case .usdz:
+            return "Apple's format: Quick Look and AR on iPhone, iPad, and Mac."
+        case .ply:
+            return textured
+                ? "Points and triangles with photo vertex colors (no texture) for MeshLab and CloudCompare."
+                : "Points and triangles with colors for MeshLab and CloudCompare."
+        }
+    }
+
     /// Formats this device can produce.
     static var available: [ExportFormat] {
         allCases.filter { $0 != .usdz || MDLAsset.canExportFileExtension("usdz") }
@@ -82,9 +103,28 @@ enum MeshExporter {
     }
 
     /// Writes the mesh in `colorMode`: the photo texture for `.texture` (GLB, OBJ + MTL + JPG, USDZ;
-    /// PLY gets the photo vertex colors), otherwise that mode's vertex colors.
+    /// PLY gets the photo vertex colors), otherwise that mode's vertex colors. Below full detail
+    /// the mesh that the file uses is simplified first.
     static func export(_ mesh: CapturedMesh, format: ExportFormat, colorMode: MeshColorMode,
-                       progress: @escaping Progress) throws -> ExportResult {
+                       detail: ExportDetail = .full, progress: @escaping Progress) throws -> ExportResult {
+        guard !mesh.isEmpty else { throw MeshExportError.emptyMesh }
+        guard detail != .full else {
+            return try write(mesh, format: format, colorMode: colorMode, progress: progress)
+        }
+        let usesTexture = colorMode == .texture && mesh.textured != nil && format != .ply
+        // USDZ may fall back to photo vertex colors, so it needs both meshes.
+        let simplified = mesh.simplified(ratio: detail.ratio,
+                                         simplifyBase: !usesTexture || format == .usdz,
+                                         simplifyTexture: usesTexture) { value in
+            progress(value * 0.5)
+        }
+        return try write(simplified, format: format, colorMode: colorMode) { value in
+            progress(0.5 + value * 0.5)
+        }
+    }
+
+    private static func write(_ mesh: CapturedMesh, format: ExportFormat, colorMode: MeshColorMode,
+                              progress: @escaping Progress) throws -> ExportResult {
         guard !mesh.isEmpty else { throw MeshExportError.emptyMesh }
         let date = Date()
         progress(0)

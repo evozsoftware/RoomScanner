@@ -8,8 +8,9 @@ A personal iOS app for LiDAR 3D room scanning (iPhone Pro, iOS 17+). The app is 
 - The merged world-space mesh is classified by surface type (wall, floor, ceiling, table, seat, window, door)
 - **Photo colors:** while you scan, the app keeps up to ~300 camera keyframes (full-resolution photo + LiDAR depth, taken when the phone has moved ~15 cm or turned ~12° and isn't moving fast enough to blur). At Finish it colors every vertex from the best few photos that see it (in view, facing the camera, not hidden behind something according to the depth map). Vertices no photo saw take the color of their neighbors, or gray.
 - **Photo texture:** at Finish the app also builds a texture from the same photos. Every triangle takes the photo that sees it best (all corners in view and not hidden, facing the camera, large on screen, little motion blur); neighboring triangles prefer the same photo so there are fewer seams; brightness and white-balance differences between photos are evened out. The pieces are packed into one atlas image (JPEG, up to 8192 × 8192). Triangles no photo saw get their vertex color.
-- 3D preview with an orbit camera, a color picker (**Texture** / **Photo** / **Surface type** / **Plain**), hide-ceiling and wireframe toggles, and a **Measure** tool. Texture and photo colors are shown unlit, because the photos already contain the room's lighting.
-- Export to OBJ, binary PLY, GLB (glTF 2.0), or USDZ (with the photo texture in Texture mode, see below), saved to `Documents/Scans` (visible in the Files app under *On My iPhone › Room Scanner*) and shareable. Exports use the color mode selected in the preview.
+- 3D preview with an orbit camera, a color picker (**Texture** / **Photo** / **Surfaces** / **Plain**, with a one-line explanation of each), hide-ceiling and wireframe toggles, a **Measure** tool, and a Help button. Texture and photo colors are shown unlit, because the photos already contain the room's lighting.
+- Export to OBJ, binary PLY, GLB (glTF 2.0), or USDZ (with the photo texture in Texture mode, see below), saved to `Documents/Scans` (visible in the Files app under *On My iPhone › Room Scanner*) and shareable. Exports use the color mode selected in the preview. The **Export** sheet explains what each format is for and has a **Detail** choice (Full / 50% / 25% / 10% of the triangles).
+- **Mesh simplification (Detail):** below Full, the mesh is simplified before writing the file with quadric-error edge collapses. Each removed vertex merges into a neighbor that stays in place, so colors, normals, and texture coordinates stay exact. Hole edges, anchor borders, and texture seams never move, and collapses that would fold a triangle (in 3D or in the texture) are skipped. Flat walls and floors lose the most triangles; corners and furniture keep theirs.
 - **Measure:** in the result view (also for saved scans) turn on **Measure** and tap two points on the scan. It shows the straight-line distance plus the horizontal distance and the height difference. A third tap starts a new measurement. The points sit on the LiDAR mesh, so expect about 1–2 cm of error.
 - **Floor plan (Apple RoomPlan):** a second capture mode. RoomPlan finds walls, doors, windows, and furniture; the app draws a top-view floor plan with wall lengths and lists the floor area, ceiling height, and every size (walls, doors, windows, furniture). Export the 3D model (USDZ), the plan as an image (PNG), and all data (JSON).
 - Library (books icon on the scan screen): save scans (photo colors and texture included) to reopen later, rename or delete them, and share, rename or delete exported files
@@ -50,7 +51,7 @@ Apps signed with a free Apple ID expire after **7 days**. When it stops launchin
 
 ## Exported files
 
-All exports use the color mode selected in the preview (Texture, Photo, Surface type, or Plain).
+All exports use the color mode selected in the preview (Texture, Photo, Surfaces, or Plain) and the Detail chosen in the Export sheet.
 
 In **Texture** mode:
 - `.glb`: positions, normals, UVs, and the atlas JPEG embedded in the file (unlit material, `KHR_materials_unlit`). The best format for the textured scan: opens in Blender, Windows 3D Viewer, three.js and online glTF viewers.
@@ -98,7 +99,10 @@ Source layout (`RoomScanner/`):
 | `ScanMeasurement.swift` | Measuring tool model: two points, distance, horizontal / height |
 | `MeasurementMarkers.swift` | SceneKit dots and bar for a measurement |
 | `MeasurementBar.swift` | Measuring tool instructions and result in the result panel |
-| `MeshExporter.swift` | Export dispatch + vertex-color OBJ / PLY / USDZ writers |
+| `MeshExporter.swift` | Export dispatch (simplify, then write), format explanations, vertex-color OBJ / PLY / USDZ writers |
+| `ExportSheet.swift` | Export sheet: format list with explanations, Detail picker |
+| `ExportDetail.swift` | Detail levels (Full / 50% / 25% / 10%) |
+| `MeshSimplifier.swift` | Quadric-error half-edge collapse simplification for the scan and the textured mesh |
 | `TexturedExports.swift` | Textured OBJ + MTL + JPG (folder and zip) and textured USDZ |
 | `GLBWriter.swift` | GLB (glTF 2.0 binary) writers, vertex colors or textured |
 | `ExportModel.swift` | Runs exports in the background, publishes progress |

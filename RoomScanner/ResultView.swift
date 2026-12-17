@@ -21,6 +21,8 @@ struct ResultView: View {
     @State private var saveError: String?
     @State private var isMeasuring = false
     @State private var measurement = ScanMeasurement()
+    @State private var showExport = false
+    @State private var showHelp = false
 
     init(mesh: CapturedMesh, mode: Mode) {
         self.mesh = mesh
@@ -61,6 +63,9 @@ struct ResultView: View {
                 }
                 panel
             }
+            .sheet(isPresented: $showHelp) {
+                HelpView()
+            }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -78,15 +83,14 @@ struct ResultView: View {
                         Button("Close", action: onClose)
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Section("Colors: \(options.colorMode.title)") {
-                            ForEach(ExportFormat.available) { format in
-                                Button(format.title(for: options.colorMode)) {
-                                    exporter.export(mesh, format: format, colorMode: options.colorMode)
-                                }
-                            }
-                        }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showHelp = true
+                    } label: {
+                        Label("Help", systemImage: "questionmark.circle")
+                    }
+                    Button {
+                        showExport = true
                     } label: {
                         Label("Export", systemImage: "square.and.arrow.down")
                     }
@@ -113,6 +117,11 @@ struct ResultView: View {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(exporter.errorMessage ?? "")
+            }
+        }
+        .sheet(isPresented: $showExport) {
+            ExportSheet(mesh: mesh, colorMode: options.colorMode) { format, detail in
+                exporter.export(mesh, format: format, colorMode: options.colorMode, detail: detail)
             }
         }
         .alert("Save to library", isPresented: $showSaveAlert) {
@@ -162,6 +171,10 @@ struct ResultView: View {
                 }
             }
             .pickerStyle(.segmented)
+
+            Text(options.colorMode.explanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             HStack {
                 Toggle("Hide ceiling", isOn: $options.hideCeiling)
@@ -216,6 +229,10 @@ struct ResultView: View {
                     .buttonStyle(.borderedProminent)
                 }
                 .controlSize(.large)
+
+                Text("Continue scanning adds to this scan. New scan discards it unless you saved it.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding()

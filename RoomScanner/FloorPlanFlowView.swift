@@ -9,6 +9,16 @@ struct FloorPlanFlowView: View {
     @State private var showResult = false
 
     var body: some View {
+        if showResult, let room = session.room {
+            FloorPlanResultView(room: room) {
+                dismiss()
+            }
+        } else {
+            captureScreen
+        }
+    }
+
+    private var captureScreen: some View {
         ZStack {
             FloorPlanCaptureView(session: session)
                 .ignoresSafeArea()
@@ -49,14 +59,6 @@ struct FloorPlanFlowView: View {
 
                 hint
                     .padding()
-            }
-        }
-        .fullScreenCover(isPresented: $showResult) {
-            if let room = session.room {
-                FloorPlanResultView(room: room) {
-                    showResult = false
-                    dismiss()
-                }
             }
         }
     }

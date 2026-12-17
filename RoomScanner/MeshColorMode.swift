@@ -18,8 +18,18 @@ enum MeshColorMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .texture: return "Texture"
         case .photo: return "Photo"
-        case .surface: return "Surface type"
+        case .surface: return "Surfaces"
         case .plain: return "Plain"
+        }
+    }
+
+    /// One line for the result screen: what the mode shows.
+    var explanation: String {
+        switch self {
+        case .texture: return "Photo texture: every surface shows the sharpest photo of it."
+        case .photo: return "One color per point, blended from the photos. Softer than Texture."
+        case .surface: return "Colored by what ARKit recognized (see the legend)."
+        case .plain: return "Uniform gray, to judge the shape."
         }
     }
 

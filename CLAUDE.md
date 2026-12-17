@@ -31,6 +31,7 @@ Personal iOS LiDAR room-scanning app. It won't be published, only installed on t
 - Measuring tool in the result view: tap two points on the scan (SceneKit hit test against the mesh); distance, horizontal, height
 - Explicit Start: the app opens in a ready state with mode picker (3D scan / Floor plan), steps, and Help sheet
 - Floor plan mode (RoomPlan): capture, top-view plan with wall lengths, sizes list, floor area; export USDZ / PNG / JSON to Documents/Scans
+- Export sheet with format explanations and Detail (Full / 50% / 25% / 10%): `MeshSimplifier` (QEM, half-edge collapses so vertex attributes and UVs stay exact; boundary and chart-border vertices locked; 3D and UV fold-over checks) runs before writing
 
 ## Planned features (keep the design open for them)
-- Mesh simplification before export
+- None queued. Ask the owner what's next.

@@ -10,7 +10,7 @@ final class ExportModel: ObservableObject {
     /// Set when an export finished but differs from what was asked for (e.g. USDZ without texture).
     @Published var notice: String?
 
-    func export(_ mesh: CapturedMesh, format: ExportFormat, colorMode: MeshColorMode) {
+    func export(_ mesh: CapturedMesh, format: ExportFormat, colorMode: MeshColorMode, detail: ExportDetail) {
         guard !isExporting else { return }
         isExporting = true
         progress = 0
@@ -18,7 +18,7 @@ final class ExportModel: ObservableObject {
         Task {
             do {
                 let result = try await Task.detached(priority: .userInitiated) { [weak self] in
-                    try MeshExporter.export(mesh, format: format, colorMode: colorMode) { value in
+                    try MeshExporter.export(mesh, format: format, colorMode: colorMode, detail: detail) { value in
                         Task { @MainActor in self?.progress = value }
                     }
                 }.value
