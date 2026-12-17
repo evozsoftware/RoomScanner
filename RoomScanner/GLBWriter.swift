@@ -2,7 +2,8 @@ import Foundation
 
 /// glTF 2.0 binary (.glb) writer: one mesh with POSITION, NORMAL, COLOR_0 and UInt32 indices.
 extension MeshExporter {
-    static func writeGLB(_ mesh: CapturedMesh, to url: URL, progress: @escaping Progress) throws {
+    static func writeGLB(_ mesh: CapturedMesh, colorMode: MeshColorMode, to url: URL,
+                         progress: @escaping Progress) throws {
         let n = mesh.vertexCount
         let indexCount = mesh.indices.count
         let vec3Bytes = n * 12
@@ -73,7 +74,8 @@ extension MeshExporter {
         try handle.write(contentsOf: header)
 
         // MARK: BIN chunk (streamed)
-        let colors = mesh.vertexColors(bySurface: true)
+        // glTF COLOR_0 is linear; photo colors are converted from sRGB.
+        let colors = mesh.linearVertexColors(for: colorMode)
         let total = Double(n * 3 + indexCount / 3)
         var done = 0
         let chunk = 50_000

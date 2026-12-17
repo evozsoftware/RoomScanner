@@ -35,10 +35,16 @@ struct ScanView: View {
                 ZStack {
                     Color.black.opacity(0.45).ignoresSafeArea()
                     VStack(spacing: 12) {
-                        ProgressView()
-                            .controlSize(.large)
-                        Text("Building mesh…")
+                        if let fraction = scanner.processingFraction {
+                            ProgressView(value: fraction)
+                                .frame(width: 220)
+                        } else {
+                            ProgressView()
+                                .controlSize(.large)
+                        }
+                        Text(scanner.processingMessage)
                             .font(.headline)
+                            .monospacedDigit()
                     }
                     .padding(24)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -73,6 +79,10 @@ struct ScanView: View {
                 Text(scanner.trackingMessage)
                     .font(.subheadline.weight(.semibold))
                 Text("\(scanner.chunkCount) chunks · \(scanner.triangleCount.formatted()) triangles")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Text("\(scanner.keyframeCount) photos for color")
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)

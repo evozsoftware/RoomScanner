@@ -12,13 +12,19 @@ struct ResultView: View {
     let mode: Mode
 
     @EnvironmentObject private var store: ScanStore
-    @State private var options = MeshPreviewOptions()
+    @State private var options: MeshPreviewOptions
     @StateObject private var exporter = ExportModel()
     @State private var showSaveAlert = false
     @State private var saveName = ""
     @State private var savedName: String?
     @State private var isSaving = false
     @State private var saveError: String?
+
+    init(mesh: CapturedMesh, mode: Mode) {
+        self.mesh = mesh
+        self.mode = mode
+        _options = State(initialValue: MeshPreviewOptions(colorMode: mesh.defaultColorMode))
+    }
 
     private var title: String {
         switch mode {
@@ -59,8 +65,12 @@ struct ResultView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        ForEach(ExportFormat.available) { format in
-                            Button(format.title) { exporter.export(mesh, format: format) }
+                        Section("Colors: \(options.colorMode.title)") {
+                            ForEach(ExportFormat.available) { format in
+                                Button(format.title) {
+                                    exporter.export(mesh, format: format, colorMode: options.colorMode)
+                                }
+                            }
                         }
                     } label: {
                         Label("Export", systemImage: "square.and.arrow.down")
@@ -131,15 +141,21 @@ struct ResultView: View {
                     .foregroundStyle(.green)
             }
 
+            Picker("Colors", selection: $options.colorMode) {
+                ForEach(mesh.availableColorModes) { colorMode in
+                    Text(colorMode.title).tag(colorMode)
+                }
+            }
+            .pickerStyle(.segmented)
+
             HStack {
-                Toggle("Colors", isOn: $options.colorBySurface)
                 Toggle("Hide ceiling", isOn: $options.hideCeiling)
                 Toggle("Wireframe", isOn: $options.wireframe)
             }
             .toggleStyle(.button)
             .font(.subheadline)
 
-            if options.colorBySurface {
+            if options.colorMode == .surface {
                 legend
             }
 

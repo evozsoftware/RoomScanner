@@ -59,15 +59,17 @@ enum MeshExporter {
         return try scansDirectory().appendingPathComponent(name)
     }
 
-    static func export(_ mesh: CapturedMesh, format: ExportFormat, progress: @escaping Progress) throws -> URL {
+    /// Writes the mesh with the vertex colors of `colorMode`.
+    static func export(_ mesh: CapturedMesh, format: ExportFormat, colorMode: MeshColorMode,
+                       progress: @escaping Progress) throws -> URL {
         guard !mesh.isEmpty else { throw MeshExportError.emptyMesh }
         let url = try makeFileURL(for: format)
         progress(0)
         switch format {
-        case .obj: try writeOBJ(mesh, to: url, progress: progress)
-        case .ply: try writePLY(mesh, to: url, progress: progress)
-        case .glb: try writeGLB(mesh, to: url, progress: progress)
-        case .usdz: try writeUSDZ(mesh, to: url, progress: progress)
+        case .obj: try writeOBJ(mesh, colorMode: colorMode, to: url, progress: progress)
+        case .ply: try writePLY(mesh, colorMode: colorMode, to: url, progress: progress)
+        case .glb: try writeGLB(mesh, colorMode: colorMode, to: url, progress: progress)
+        case .usdz: try writeUSDZ(mesh, colorMode: colorMode, to: url, progress: progress)
         }
         progress(1)
         return url
@@ -87,11 +89,12 @@ enum MeshExporter {
 
     // MARK: - OBJ (streamed text)
 
-    private static func writeOBJ(_ mesh: CapturedMesh, to url: URL, progress: @escaping Progress) throws {
+    private static func writeOBJ(_ mesh: CapturedMesh, colorMode: MeshColorMode, to url: URL,
+                                 progress: @escaping Progress) throws {
         let handle = try openForWriting(url)
         defer { try? handle.close() }
 
-        let colors = mesh.vertexColors(bySurface: true)
+        let colors = mesh.vertexColors(for: colorMode)
         let totalLines = Double(mesh.vertexCount * 2 + mesh.triangleCount)
         var linesDone = 0
         let chunkLines = 20_000
@@ -111,7 +114,7 @@ enum MeshExporter {
 
         buffer += "# RoomScanner export\n"
         buffer += "# vertices: \(mesh.vertexCount) triangles: \(mesh.triangleCount)\n"
-        buffer += "# vertex format: v x y z r g b (meters, y-up)\n"
+        buffer += "# vertex format: v x y z r g b (meters, y-up), colors: \(colorMode.title)\n"
 
         for i in 0..<mesh.vertexCount {
             let p = mesh.vertices[i]
@@ -145,7 +148,8 @@ enum MeshExporter {
 
     // MARK: - PLY (binary little endian)
 
-    private static func writePLY(_ mesh: CapturedMesh, to url: URL, progress: @escaping Progress) throws {
+    private static func writePLY(_ mesh: CapturedMesh, colorMode: MeshColorMode, to url: URL,
+                                 progress: @escaping Progress) throws {
         let handle = try openForWriting(url)
         defer { try? handle.close() }
 
@@ -170,7 +174,7 @@ enum MeshExporter {
         """
         try handle.write(contentsOf: Data(header.utf8))
 
-        let colors = mesh.vertexColors(bySurface: true)
+        let colors = mesh.vertexColors(for: colorMode)
         let total = Double(mesh.vertexCount + mesh.triangleCount)
         let chunk = 50_000
         var data = Data()
@@ -217,10 +221,11 @@ enum MeshExporter {
 
     // MARK: - USDZ (ModelIO)
 
-    private static func writeUSDZ(_ mesh: CapturedMesh, to url: URL, progress: @escaping Progress) throws {
+    private static func writeUSDZ(_ mesh: CapturedMesh, colorMode: MeshColorMode, to url: URL,
+                                  progress: @escaping Progress) throws {
         guard MDLAsset.canExportFileExtension("usdz") else { throw MeshExportError.usdzUnsupported }
 
-        let colors = mesh.vertexColors(bySurface: true)
+        let colors = mesh.vertexColors(for: colorMode)
         var interleaved: [Float] = []
         interleaved.reserveCapacity(mesh.vertexCount * 9)
         for i in 0..<mesh.vertexCount {

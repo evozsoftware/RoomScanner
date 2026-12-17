@@ -8,7 +8,7 @@ final class ExportModel: ObservableObject {
     @Published private(set) var lastExport: URL?
     @Published var errorMessage: String?
 
-    func export(_ mesh: CapturedMesh, format: ExportFormat) {
+    func export(_ mesh: CapturedMesh, format: ExportFormat, colorMode: MeshColorMode) {
         guard !isExporting else { return }
         isExporting = true
         progress = 0
@@ -16,7 +16,7 @@ final class ExportModel: ObservableObject {
         Task {
             do {
                 let url = try await Task.detached(priority: .userInitiated) { [weak self] in
-                    try MeshExporter.export(mesh, format: format) { value in
+                    try MeshExporter.export(mesh, format: format, colorMode: colorMode) { value in
                         Task { @MainActor in self?.progress = value }
                     }
                 }.value

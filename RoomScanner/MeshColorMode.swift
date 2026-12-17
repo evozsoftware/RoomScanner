@@ -1,0 +1,50 @@
+import Foundation
+import simd
+
+/// How the mesh is colored in the preview and in exports.
+enum MeshColorMode: String, CaseIterable, Identifiable, Sendable {
+    /// Per-vertex colors blended from the camera photos.
+    case photo
+    /// Colors by ARKit surface classification.
+    case surface
+    /// One neutral gray.
+    case plain
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .photo: return "Photo"
+        case .surface: return "Surface type"
+        case .plain: return "Plain"
+        }
+    }
+
+    /// Photo-based modes already contain the room's lighting, so the preview shows them unlit.
+    var isPhotographic: Bool {
+        self == .photo
+    }
+}
+
+/// sRGB transfer-function helpers. Photo colors are stored as sRGB; glTF COLOR_0 and SceneKit
+/// vertex colors are linear.
+enum ColorMath {
+    @inline(__always)
+    static func srgbToLinear(_ c: Float) -> Float {
+        c <= 0.04045 ? c / 12.92 : powf((c + 0.055) / 1.055, 2.4)
+    }
+
+    static func srgbToLinear(_ c: SIMD3<Float>) -> SIMD3<Float> {
+        SIMD3<Float>(srgbToLinear(c.x), srgbToLinear(c.y), srgbToLinear(c.z))
+    }
+
+    static func srgbToLinear(_ colors: [SIMD3<Float>]) -> [SIMD3<Float>] {
+        colors.map { srgbToLinear($0) }
+    }
+
+    /// 0...1 to 0...255, clamped.
+    @inline(__always)
+    static func byte(_ v: Float) -> UInt8 {
+        UInt8(max(0, min(255, (v * 255).rounded())))
+    }
+}

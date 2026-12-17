@@ -10,13 +10,16 @@ enum MeshArchiveError: LocalizedError {
 /// Compact binary format for saving a CapturedMesh inside the app library.
 /// Layout (little endian): magic, version, vertexCount, indexCount, boundsMin(3f), boundsMax(3f),
 /// positions(3f each), normals(3f each), indices(u32), faceClasses(u8), vertexClasses(u8).
+/// Version 2 appends flags (u32; bit 0 = photo colors) and, when bit 0 is set, vertexCount × RGB (u8, sRGB).
+/// Version 1 files still load.
 extension CapturedMesh {
     private static let magic: UInt32 = 0x3143_5352 // "RSC1"
-    private static let version: UInt32 = 1
+    private static let currentVersion: UInt32 = 2
+    private static let photoColorsFlag: UInt32 = 1
 
     func archived() -> Data {
         var data = Data()
-        data.reserveCapacity(40 + vertexCount * 25 + indices.count * 4 + faceClasses.count)
+        data.reserveCapacity(44 + vertexCount * 28 + indices.count * 4 + faceClasses.count)
 
         func put<T>(_ value: T) {
             var v = value
@@ -27,7 +30,7 @@ extension CapturedMesh {
         }
 
         put(Self.magic)
-        put(Self.version)
+        put(Self.currentVersion)
         put(UInt32(vertexCount))
         put(UInt32(indices.count))
         put3(boundsMin)
@@ -37,6 +40,20 @@ extension CapturedMesh {
         for i in indices { put(i) }
         data.append(contentsOf: faceClasses.map { UInt8($0.rawValue) })
         data.append(contentsOf: vertexClasses.map { UInt8($0.rawValue) })
+
+        // v2
+        let photo = hasPhotoColors ? photoColors : nil
+        put(photo == nil ? UInt32(0) : Self.photoColorsFlag)
+        if let photo {
+            var rgb = [UInt8]()
+            rgb.reserveCapacity(vertexCount * 3)
+            for c in photo {
+                rgb.append(ColorMath.byte(c.x))
+                rgb.append(ColorMath.byte(c.y))
+                rgb.append(ColorMath.byte(c.z))
+            }
+            data.append(contentsOf: rgb)
+        }
         return data
     }
 
@@ -64,7 +81,9 @@ extension CapturedMesh {
                 return v
             }
 
-            guard try u32() == Self.magic, try u32() == Self.version else { throw MeshArchiveError.badFormat }
+            guard try u32() == Self.magic else { throw MeshArchiveError.badFormat }
+            let version = try u32()
+            guard version >= 1, version <= Self.currentVersion else { throw MeshArchiveError.badFormat }
             let vertexCount = try Int(u32())
             let indexCount = try Int(u32())
             guard indexCount % 3 == 0 else { throw MeshArchiveError.badFormat }
@@ -103,6 +122,22 @@ extension CapturedMesh {
             }
             offset += vertexCount
 
+            var photoColors: [SIMD3<Float>]?
+            if version >= 2 {
+                let flags = try u32()
+                if flags & Self.photoColorsFlag != 0 {
+                    try need(vertexCount * 3)
+                    var colors = [SIMD3<Float>]()
+                    colors.reserveCapacity(vertexCount)
+                    for k in 0..<vertexCount {
+                        let base = offset + k * 3
+                        colors.append(SIMD3<Float>(Float(raw[base]), Float(raw[base + 1]), Float(raw[base + 2])) / 255)
+                    }
+                    offset += vertexCount * 3
+                    photoColors = colors
+                }
+            }
+
             return CapturedMesh(
                 vertices: vertices,
                 normals: normals,
@@ -110,7 +145,8 @@ extension CapturedMesh {
                 faceClasses: faceClasses,
                 vertexClasses: vertexClasses,
                 boundsMin: boundsMin,
-                boundsMax: boundsMax
+                boundsMax: boundsMax,
+                photoColors: photoColors
             )
         }
     }

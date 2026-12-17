@@ -2,13 +2,14 @@
 
 A personal iOS app for LiDAR 3D room scanning (iPhone Pro, iOS 17+). The app is built on GitHub Actions as an **unsigned .ipa** and installed from Windows with **Sideloadly**.
 
-## Features (v1)
+## Features
 
-- Live LiDAR scanning with a mesh wireframe, occlusion, coaching overlay, tracking hints, and chunk/triangle counts
+- Live LiDAR scanning with a mesh wireframe, occlusion, coaching overlay, tracking hints, and chunk/triangle/photo counts
 - The merged world-space mesh is classified by surface type (wall, floor, ceiling, table, seat, window, door)
-- 3D preview with an orbit camera, color by surface type, a hide-ceiling toggle and a wireframe toggle
-- Export to OBJ (vertex colors + normals), binary PLY, GLB (glTF 2.0), or USDZ, saved to `Documents/Scans` (visible in the Files app under *On My iPhone › Room Scanner*) and shareable
-- Library (books icon on the scan screen): save scans to reopen later, rename or delete them, and share, rename or delete exported files
+- **Photo colors:** while you scan, the app keeps up to ~300 camera keyframes (full-resolution photo + LiDAR depth, taken when the phone has moved ~15 cm or turned ~12° and isn't moving fast enough to blur). At Finish it colors every vertex from the best few photos that see it (in view, facing the camera, not hidden behind something according to the depth map). Vertices no photo saw take the color of their neighbors, or gray.
+- 3D preview with an orbit camera, a color picker (**Photo** / **Surface type** / **Plain**), a hide-ceiling toggle and a wireframe toggle. Photo colors are shown unlit, because the photos already contain the room's lighting.
+- Export to OBJ (vertex colors + normals), binary PLY, GLB (glTF 2.0), or USDZ, saved to `Documents/Scans` (visible in the Files app under *On My iPhone › Room Scanner*) and shareable. Exports use the color mode selected in the preview.
+- Library (books icon on the scan screen): save scans (photo colors included) to reopen later, rename or delete them, and share, rename or delete exported files
 
 ## Installing on your iPhone from Windows
 
@@ -46,9 +47,11 @@ Apps signed with a free Apple ID expire after **7 days**. When it stops launchin
 
 ## Exported files
 
-- `.obj`: text, `v x y z r g b` vertex colors + `vn` normals, meters, Y-up. Opens in Blender, MeshLab, CloudCompare.
-- `.ply`: binary little-endian, positions + normals + RGB. Best for MeshLab and CloudCompare.
-- `.glb`: glTF 2.0 binary with positions, normals, and vertex colors (COLOR_0). Opens in Blender, three.js, and online glTF viewers.
+All exports use the color mode selected in the preview (Photo, Surface type, or Plain).
+
+- `.obj`: text, `v x y z r g b` vertex colors (sRGB) + `vn` normals, meters, Y-up. Opens in Blender, MeshLab, CloudCompare.
+- `.ply`: binary little-endian, positions + normals + RGB (sRGB). Best for MeshLab and CloudCompare.
+- `.glb`: glTF 2.0 binary with positions, normals, and vertex colors (COLOR_0, linear as glTF requires). Opens in Blender, three.js, and online glTF viewers.
 - `.usdz`: opens in Quick Look on iOS/macOS. Only offered when the device supports it.
 
 Find them in **Files › On My iPhone › Room Scanner › Scans**, or use the Share button after export.
@@ -67,13 +70,20 @@ Source layout (`RoomScanner/`):
 | `RoomScannerApp.swift` | App entry |
 | `ContentView.swift` | Scan UI, LiDAR-required screen |
 | `ARViewContainer.swift` | RealityKit ARView + coaching overlay |
-| `ScanController.swift` | AR session, mesh anchor tracking, stats |
+| `ScanController.swift` | AR session, mesh anchor tracking, stats, keyframe selection |
+| `KeyframeRecorder.swift` | Writes keyframes (JPEG + raw depth) to a temp folder on a background queue |
+| `ScanProcessor.swift` | Finish pipeline: merge anchors, then color from photos |
+| `KeyframeSet.swift` | Keyframe cameras, frustum culling, projection and depth (occlusion) tests |
+| `PhotoColorizer.swift` | Per-vertex photo colors from the best keyframes |
+| `RGBAImage.swift` | Decodes keyframe photos into RGBA buffers, bilinear sampling |
+| `ProgressCounter.swift` | Thread-safe progress for parallel work |
 | `CapturedMesh.swift` | Merged mesh model + extraction from ARMeshAnchors |
+| `MeshColorMode.swift` | Color modes (Photo / Surface type / Plain) + sRGB helpers |
 | `MeshPreview.swift` | SceneKit preview |
 | `ResultView.swift` | Result screen |
 | `MeshExporter.swift` | OBJ / PLY / USDZ writers |
 | `GLBWriter.swift` | GLB (glTF 2.0 binary) writer |
 | `ExportModel.swift` | Runs exports in the background, publishes progress |
-| `MeshArchive.swift` | Binary save format for library scans |
+| `MeshArchive.swift` | Binary save format for library scans (v2 adds photo colors; v1 still loads) |
 | `ScanStore.swift` | Saved-scan library + exported file list |
 | `LibraryView.swift` | Library screen |

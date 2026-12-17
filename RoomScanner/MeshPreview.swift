@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 struct MeshPreviewOptions: Equatable {
-    var colorBySurface = true
+    var colorMode: MeshColorMode = .surface
     var hideCeiling = false
     var wireframe = false
 }
@@ -99,7 +99,8 @@ struct MeshPreview: UIViewRepresentable {
         let stride = MemoryLayout<SIMD3<Float>>.stride
         let vertexData = mesh.vertices.withUnsafeBufferPointer { Data(buffer: $0) }
         let normalData = mesh.normals.withUnsafeBufferPointer { Data(buffer: $0) }
-        let colors = mesh.vertexColors(bySurface: options.colorBySurface)
+        // SceneKit treats vertex colors as linear, so sRGB photo colors are converted first.
+        let colors = mesh.linearVertexColors(for: options.colorMode)
         let colorData = colors.withUnsafeBufferPointer { Data(buffer: $0) }
 
         func source(_ data: Data, _ semantic: SCNGeometrySource.Semantic) -> SCNGeometrySource {
@@ -129,7 +130,8 @@ struct MeshPreview: UIViewRepresentable {
         )
 
         let material = SCNMaterial()
-        material.lightingModel = .lambert
+        // Photos already contain the room's lighting: show them unlit. Shade the flat palettes.
+        material.lightingModel = options.colorMode.isPhotographic && mesh.hasPhotoColors ? .constant : .lambert
         material.isDoubleSided = true
         material.diffuse.contents = UIColor.white
         material.fillMode = options.wireframe ? .lines : .fill

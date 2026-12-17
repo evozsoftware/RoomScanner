@@ -43,6 +43,14 @@ enum SurfaceType: Int, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// The vertices and faces of the merged mesh that came from one ARMeshAnchor.
+struct MeshChunk: Sendable {
+    let vertexRange: Range<Int>
+    let faceRange: Range<Int>
+    let boundsMin: SIMD3<Float>
+    let boundsMax: SIMD3<Float>
+}
+
 /// A single merged world-space triangle mesh built from all ARMeshAnchors.
 struct CapturedMesh: Identifiable, Sendable {
     let id = UUID()
@@ -56,6 +64,11 @@ struct CapturedMesh: Identifiable, Sendable {
     let vertexClasses: [SurfaceType]
     let boundsMin: SIMD3<Float>
     let boundsMax: SIMD3<Float>
+    /// Per-vertex colors blended from the camera photos (sRGB, 0...1). Nil when no photos were captured.
+    var photoColors: [SIMD3<Float>]? = nil
+    /// Per-anchor vertex/face ranges and bounds from the merge, used to cull work per chunk.
+    /// Empty for scans loaded from the library.
+    var chunks: [MeshChunk] = []
 
     var vertexCount: Int { vertices.count }
     var triangleCount: Int { indices.count / 3 }
@@ -67,11 +80,39 @@ struct CapturedMesh: Identifiable, Sendable {
 
     static let neutralColor = SIMD3<Float>(0.80, 0.80, 0.80)
 
-    func vertexColors(bySurface: Bool) -> [SIMD3<Float>] {
-        if bySurface {
+    var hasPhotoColors: Bool { photoColors?.count == vertices.count }
+
+    var availableColorModes: [MeshColorMode] {
+        hasPhotoColors ? [.photo, .surface, .plain] : [.surface, .plain]
+    }
+
+    var defaultColorMode: MeshColorMode { hasPhotoColors ? .photo : .surface }
+
+    /// Display colors, one per vertex. Photo colors are sRGB; the surface palette is used as-is.
+    func vertexColors(for mode: MeshColorMode) -> [SIMD3<Float>] {
+        switch mode {
+        case .photo:
+            if let photoColors, photoColors.count == vertices.count { return photoColors }
             return vertexClasses.map { $0.color }
+        case .surface:
+            return vertexClasses.map { $0.color }
+        case .plain:
+            return [SIMD3<Float>](repeating: Self.neutralColor, count: vertices.count)
         }
-        return [SIMD3<Float>](repeating: Self.neutralColor, count: vertices.count)
+    }
+
+    /// Colors for consumers that expect linear values (glTF COLOR_0, SceneKit vertex colors):
+    /// photo colors are converted from sRGB, the surface palette is used as-is.
+    func linearVertexColors(for mode: MeshColorMode) -> [SIMD3<Float>] {
+        let colors = vertexColors(for: mode)
+        return mode == .photo && hasPhotoColors ? ColorMath.srgbToLinear(colors) : colors
+    }
+
+    /// The anchor chunks, or the whole mesh as one chunk when they are not known.
+    var processingChunks: [MeshChunk] {
+        if !chunks.isEmpty { return chunks }
+        return [MeshChunk(vertexRange: 0..<vertexCount, faceRange: 0..<triangleCount,
+                          boundsMin: boundsMin, boundsMax: boundsMax)]
     }
 
     /// Triangle indices with faces of the given classes removed.
@@ -114,8 +155,14 @@ extension CapturedMesh {
 
         var minP = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
         var maxP = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+        var chunks: [MeshChunk] = []
+        chunks.reserveCapacity(anchors.count)
 
         for anchor in anchors {
+            let vertexStart = vertices.count
+            let faceStart = faceClasses.count
+            var chunkMin = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+            var chunkMax = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
             let geometry = anchor.geometry
             let transform = anchor.transform
             let rotation = simd_float3x3(
@@ -133,8 +180,12 @@ extension CapturedMesh {
                 let world4 = transform * SIMD4<Float>(local, 1)
                 let world = SIMD3<Float>(world4.x, world4.y, world4.z)
                 vertices.append(world)
-                minP = simd_min(minP, world)
-                maxP = simd_max(maxP, world)
+                chunkMin = simd_min(chunkMin, world)
+                chunkMax = simd_max(chunkMax, world)
+            }
+            if vertices.count > vertexStart {
+                minP = simd_min(minP, chunkMin)
+                maxP = simd_max(maxP, chunkMax)
             }
 
             // Normals
@@ -185,6 +236,12 @@ extension CapturedMesh {
                     }
                 }
             }
+
+            if vertices.count > vertexStart {
+                chunks.append(MeshChunk(vertexRange: vertexStart..<vertices.count,
+                                        faceRange: faceStart..<faceClasses.count,
+                                        boundsMin: chunkMin, boundsMax: chunkMax))
+            }
         }
 
         if vertices.isEmpty {
@@ -199,7 +256,8 @@ extension CapturedMesh {
             faceClasses: faceClasses,
             vertexClasses: vertexClasses,
             boundsMin: minP,
-            boundsMax: maxP
+            boundsMax: maxP,
+            chunks: chunks
         )
     }
 

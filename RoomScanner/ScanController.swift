@@ -3,14 +3,19 @@ import Combine
 import RealityKit
 import SwiftUI
 
-/// Owns the AR session for the scan screen and tracks the live mesh anchors.
+/// Owns the AR session for the scan screen, tracks the live mesh anchors and picks camera
+/// keyframes for photo coloring.
 @MainActor
 final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var trackingMessage = "Starting…"
     @Published private(set) var isPaused = false
     @Published private(set) var chunkCount = 0
     @Published private(set) var triangleCount = 0
+    @Published private(set) var keyframeCount = 0
     @Published private(set) var errorMessage: String?
+    /// Shown in the processing overlay while Finish runs.
+    @Published private(set) var processingMessage = "Building mesh…"
+    @Published private(set) var processingFraction: Double?
 
     @Published var showWireframe = true {
         didSet { applyViewOptions() }
@@ -23,9 +28,27 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     /// Live mesh chunks, keyed by anchor id.
     private(set) var meshAnchors: [UUID: ARMeshAnchor] = [:]
 
+    /// Writes keyframes (photo + depth) for coloring the mesh at Finish.
+    let recorder = KeyframeRecorder()
+
     private weak var arView: ARView?
     private var statsDirty = false
     private var statsTimer: Timer?
+    private var lastKeyframe: CameraPose?
+    private var previousFrame: CameraPose?
+
+    private struct CameraPose {
+        let time: TimeInterval
+        let transform: simd_float4x4
+
+        var position: SIMD3<Float> {
+            SIMD3<Float>(transform.columns.3.x, transform.columns.3.y, transform.columns.3.z)
+        }
+
+        var forward: SIMD3<Float> {
+            -SIMD3<Float>(transform.columns.2.x, transform.columns.2.y, transform.columns.2.z)
+        }
+    }
 
     nonisolated static var isLiDARSupported: Bool {
         ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
@@ -59,17 +82,31 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
 
     func reset() {
         meshAnchors.removeAll()
+        recorder.reset()
+        lastKeyframe = nil
+        previousFrame = nil
+        keyframeCount = 0
         statsDirty = true
         refreshStats()
         runSession(reset: true)
     }
 
-    /// Pauses the session and merges all mesh anchors off the main thread.
+    /// Pauses the session, then merges the mesh anchors and colors them from the keyframes off the
+    /// main thread. Progress goes to `processingMessage` / `processingFraction`.
     func finish() async -> CapturedMesh {
         pause()
+        processingMessage = "Building mesh…"
+        processingFraction = nil
         let anchors = Array(meshAnchors.values)
+        let keyframes = await recorder.keyframes()
+        let report: ScanProcessor.Report = { [weak self] message, fraction in
+            Task { @MainActor in
+                self?.processingMessage = message
+                self?.processingFraction = fraction
+            }
+        }
         return await Task.detached(priority: .userInitiated) {
-            CapturedMesh.build(from: anchors)
+            ScanProcessor.process(anchors: anchors, keyframes: keyframes, report: report)
         }.value
     }
 
@@ -126,10 +163,73 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func refreshStats() {
+        let photos = recorder.count
+        if photos != keyframeCount { keyframeCount = photos }
         guard statsDirty else { return }
         statsDirty = false
         chunkCount = meshAnchors.count
         triangleCount = meshAnchors.values.reduce(0) { $0 + $1.geometry.faces.count }
+    }
+
+    // MARK: - Keyframes
+
+    /// Called for every camera frame (60 Hz on the main queue), so it stays cheap: it only copies
+    /// references to the frame's pixel buffers when a keyframe is due.
+    private func handleFrame(_ frame: ARFrame) {
+        let camera = frame.camera
+        let pose = CameraPose(time: frame.timestamp, transform: camera.transform)
+        let previous = previousFrame
+        previousFrame = pose
+        guard !isPaused, case .normal = camera.trackingState else { return }
+        guard isKeyframeDue(pose, previous: previous, camera: camera),
+              !recorder.isBusy,
+              let depth = frame.sceneDepth?.depthMap
+        else { return }
+
+        let capture = KeyframeCapture(
+            image: frame.capturedImage,
+            depth: depth,
+            cameraTransform: camera.transform,
+            intrinsics: camera.intrinsics,
+            imageWidth: Int(camera.imageResolution.width),
+            imageHeight: Int(camera.imageResolution.height),
+            timestamp: frame.timestamp
+        )
+        if recorder.submit(capture) {
+            lastKeyframe = pose
+        }
+    }
+
+    /// At least 0.4 s and 15 cm or 12° from the last keyframe (all three grow once there are more than
+    /// 150, to stay near the cap), and no strong motion blur.
+    private func isKeyframeDue(_ pose: CameraPose, previous: CameraPose?, camera: ARCamera) -> Bool {
+        let scale = 1 + max(0, Float(recorder.count) - 150) / 150
+        var waited = TimeInterval.infinity
+        if let last = lastKeyframe {
+            waited = pose.time - last.time
+            guard waited >= 0.4 * Double(scale) else { return false }
+            let moved = simd_distance(pose.position, last.position)
+            let turned = Self.angle(pose.forward, last.forward)
+            guard moved >= 0.15 * scale || turned >= Self.radians(12) * scale else { return false }
+        }
+        if let previous, pose.time > previous.time {
+            // Blur estimate in pixels: camera rotation plus translation (seen from ~2 m) during the exposure.
+            let dt = Float(pose.time - previous.time)
+            let angularSpeed = Self.angle(pose.forward, previous.forward) / dt
+            let linearSpeed = simd_distance(pose.position, previous.position) / dt
+            let blur = (angularSpeed + linearSpeed / 2) * Float(camera.exposureDuration) * camera.intrinsics[0][0]
+            let limit: Float = waited > 2 ? 24 : 8
+            guard blur <= limit else { return false }
+        }
+        return true
+    }
+
+    private static func angle(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
+        atan2(simd_length(simd_cross(a, b)), simd_dot(a, b))
+    }
+
+    private static func radians(_ degrees: Float) -> Float {
+        degrees * .pi / 180
     }
 
     // MARK: - Anchor bookkeeping
@@ -176,6 +276,10 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     // MARK: - ARSessionDelegate (callbacks arrive on the main queue)
+
+    nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        MainActor.assumeIsolated { self.handleFrame(frame) }
+    }
 
     nonisolated func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
         MainActor.assumeIsolated { self.handleAdded(anchors) }
