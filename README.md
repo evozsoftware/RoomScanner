@@ -4,7 +4,11 @@ A personal iOS app for LiDAR 3D room scanning (iPhone Pro, iOS 17+). The app is 
 
 ## Features
 
-- The app opens in a **Ready** state (camera preview only, nothing recorded). Pick **3D scan** or **Floor plan**, read the short steps, and tap **Start**. While scanning: live mesh overlay, occlusion, coaching, tracking hints, triangle and photo counts, Pause / Start over (with confirmation) / Finish. A **Help** button explains every mode, toggle, and export format.
+- The app opens in a **Ready** state (camera preview only, nothing recorded). Pick **3D scan**, **Floor plan**, or **Object**, read the short steps, and tap **Start**. While scanning: live mesh overlay, occlusion, coaching, tracking hints, triangle, photo and depth-frame counts, Pause / Start over (with confirmation) / Finish. A **Help** button explains every mode, toggle, and export format; the **gear** button opens the scan settings.
+- **Capture:** keyframes are **12 MP stills** (`captureHighResolutionFrame`, HEIC) with the LiDAR depth of the video frame that triggered them; after three failures in a row the scan falls back to video frames. **White balance is locked** from Start to Finish (the same gains again after Pause). Several times a second the app also records a **depth frame** (LiDAR depth + confidence + pose, LZFSE-compressed) for alignment and the detailed mesh. Everything goes into a per-scan **capture folder**, which can be kept with a saved scan (**Keep raw capture**).
+- **Alignment (our own engine):** at Finish every photo and depth frame is matched to ARKit's mesh with point-to-plane ICP (robust weights, damped Gauss-Newton, size limits, and an inlier check); the corrections are smoothed over time. Texture edges line up better and walls don't double where tracking drifted.
+- **Mesh detail:** **Standard** uses ARKit's live mesh. **High** (2 cm) and **Fine** (1 cm) fuse the depth frames into a TSDF volume (sparse 8³ blocks, allocated only around ARKit's mesh), extract the surface with Surface Nets, remove floating noise, simplify flat areas, and copy ARKit's surface types onto it. If the room is too large for Fine, it is built at 2 cm.
+- **Reprocess:** a scan with its raw capture can be built again with other settings (mesh detail, alignment) from the result screen, also for saved scans (updated in place). The result screen shows **How this model was made** (alignment shift, mesh source, number of photos).
 - The merged world-space mesh is classified by surface type (wall, floor, ceiling, table, seat, window, door)
 - **Photo colors:** while you scan, the app keeps up to ~300 camera keyframes (full-resolution photo + LiDAR depth, taken when the phone has moved ~15 cm or turned ~12° and isn't moving fast enough to blur). At Finish it colors every vertex from the best few photos that see it (in view, facing the camera, not hidden behind something according to the depth map). Vertices no photo saw take the color of their neighbors, or gray.
 - **Photo texture:** at Finish the app also builds a texture from the same photos. Every triangle takes a photo that sees it well (all corners in view and not hidden, facing the camera, sharp, close enough; extra resolution beyond about 1.3 mm per pixel doesn't count). Neighboring triangles strongly prefer the same photo, also across the mesh's ARKit chunks, and tiny patches are merged into their surroundings, so a wall comes from a few large photo patches. Brightness and white balance are evened out per photo, then along every seam: each patch gets a smooth color correction so both sides of a seam match (seam leveling). The patches are packed into one atlas image (JPEG, up to 8192 × 8192). Triangles no photo saw get their vertex color.
@@ -13,7 +17,8 @@ A personal iOS app for LiDAR 3D room scanning (iPhone Pro, iOS 17+). The app is 
 - **Mesh simplification (Detail):** below Full, the mesh is simplified before writing the file with quadric-error edge collapses. Each removed vertex merges into a neighbor that stays in place, so colors, normals, and texture coordinates stay exact. Hole edges, anchor borders, and texture seams never move, and collapses that would fold a triangle (in 3D or in the texture) are skipped. Flat walls and floors lose the most triangles; corners and furniture keep theirs.
 - **Measure:** in the result view (also for saved scans) turn on **Measure** and tap two points on the scan. It shows the straight-line distance plus the horizontal distance and the height difference. A third tap starts a new measurement. The points sit on the LiDAR mesh, so expect about 1–2 cm of error.
 - **Floor plan (Apple RoomPlan):** a second capture mode. RoomPlan finds walls, doors, windows, and furniture; the app draws a top-view floor plan with wall lengths and lists the floor area, ceiling height, and every size (walls, doors, windows, furniture). Export the 3D model (USDZ), the plan as an image (PNG), and all data (JSON).
-- Library (books icon on the scan screen): save scans (photo colors and texture included) to reopen later, rename or delete them, and share, rename or delete exported files
+- **Object (Apple Object Capture):** a third capture mode for one object: detect it, fit the box, circle it (up to three passes, or flip it), then Apple's on-device photogrammetry builds a textured USDZ in `Documents/Scans`. It opens in Quick Look (3D and AR).
+- Library (books icon on the scan screen): save scans (photo colors and texture included, optionally the raw capture) to reopen later, rename or delete them, delete a raw capture to free space, view USDZ files in Quick Look, and share, rename or delete exported files
 
 ## Installing on your iPhone from Windows
 
@@ -82,9 +87,23 @@ Source layout (`RoomScanner/`):
 | `ContentView.swift` | Scan screen: ready card (mode, steps, Start), status, controls; LiDAR-required screen |
 | `HelpView.swift` | "How it works" sheet |
 | `ARViewContainer.swift` | RealityKit ARView + coaching overlay |
-| `ScanController.swift` | AR session phases (ready / scanning / paused), mesh anchor tracking, stats, keyframe selection |
-| `KeyframeRecorder.swift` | Writes keyframes (JPEG + raw depth) to a temp folder on a background queue |
-| `ScanProcessor.swift` | Finish pipeline: merge anchors, color from photos, build the texture |
+| `ScanController.swift` | AR session phases (ready / scanning / paused), mesh anchor tracking, stats, keyframe and depth-frame selection, 12 MP requests |
+| `ScanSettings.swift` | Scan settings (UserDefaults), mesh detail levels, processing options |
+| `ScanSettingsView.swift` | Settings sheet (gear button) |
+| `CameraLock.swift` | White balance lock on ARKit's capture device |
+| `DepthMap.swift` | LiDAR depth + confidence + camera, binary record format (LZFSE), binary helpers |
+| `KeyframeRecorder.swift` | Writes keyframes (HEIC/JPEG + depth record) into the capture folder on a background queue |
+| `DepthFrameRecorder.swift` | Appends depth frames to the capture's `depth.bin` on a background queue |
+| `CaptureFolder.swift` | A scan's raw capture: manifest, ARKit mesh, keyframes, depth frames |
+| `ScanProcessor.swift` | Finish and reprocess pipeline: align, mesh (ARKit or fused), colors, texture, summary |
+| `PoseRefiner.swift` | Point-to-plane ICP of photos and depth frames against ARKit's mesh, time smoothing |
+| `PointGrid.swift` | Uniform grid for nearest-point queries |
+| `TSDFVolume.swift` | Sparse-block TSDF volume around ARKit's mesh, depth integration |
+| `SurfaceNets.swift` | Surface extraction from the TSDF (Surface Nets) |
+| `FusedMeshBuilder.swift` | High/Fine mesh: fusion, cleanup, winding, simplification, surface types |
+| `MeshChunker.swift` | Splits a mesh into spatial chunks for the photo pipeline |
+| `ReprocessView.swift` | Reprocess sheet and model, processing summary view |
+| `ObjectCaptureFlowView.swift` | Object mode: Object Capture session, on-device photogrammetry, result |
 | `KeyframeSet.swift` | Keyframe cameras, frustum culling, projection and depth (occlusion) tests |
 | `PhotoColorizer.swift` | Per-vertex photo colors from the best keyframes, exposure gains |
 | `ExposureGains.swift` | Solves per-photo RGB gains that even out exposure and white balance |

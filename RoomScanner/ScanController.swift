@@ -391,6 +391,10 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         highResFailures = 0
+        let source = capture.imageWidth >= 3000 ? "12 MP" : "\(capture.imageWidth)×\(capture.imageHeight) stills"
+        if source != photoSource {
+            photoSource = source
+        }
         if !recorder.submit(capture) {
             lastKeyframe = previous
         }

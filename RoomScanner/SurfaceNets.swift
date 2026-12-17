@@ -13,8 +13,9 @@ enum SurfaceNets {
     }
 
     /// Neighbors whose distances differ by more than this (in truncation units) are a depth jump, not a
-    /// surface.
-    static let maxJump: Float = 0.8
+    /// surface. A real surface changes by about voxel / truncation per voxel (more where it was only seen
+    /// at a steep angle); free space next to the back of an object jumps from +1 to below 0.
+    static let maxJump: Float = 1.2
 
     /// Corner k of a voxel cube is offset by (k & 1, k >> 1 & 1, k >> 2 & 1).
     private static let edges: [(Int, Int)] = {

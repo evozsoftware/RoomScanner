@@ -66,18 +66,19 @@ struct PointGrid: Sendable {
 
     var isEmpty: Bool { points.isEmpty }
 
-    /// The nearest point within `maxDistance`, which must not exceed the cell size (only the 27 cells
-    /// around p are searched).
+    /// The nearest point within `maxDistance`, which must not exceed the cell size (at most the 2×2×2
+    /// cells the search sphere's bounding box touches are searched).
     func nearest(to p: SIMD3<Float>, within maxDistance: Float) -> Match? {
         guard p.x.isFinite, p.y.isFinite, p.z.isFinite else { return nil }
-        let c = Self.cell(p, inverseCell)
+        let reach = SIMD3<Float>(repeating: min(maxDistance, cellSize))
+        let lo = Self.cell(p - reach, inverseCell)
+        let hi = Self.cell(p + reach, inverseCell)
         var best = -1
         var bestDistance = maxDistance * maxDistance
-        for dz in Int32(-1)...Int32(1) {
-            for dy in Int32(-1)...Int32(1) {
-                for dx in Int32(-1)...Int32(1) {
-                    let neighbor = SIMD3<Int32>(c.x &+ dx, c.y &+ dy, c.z &+ dz)
-                    guard let range = cells[Self.key(neighbor)] else { continue }
+        for z in lo.z...hi.z {
+            for y in lo.y...hi.y {
+                for x in lo.x...hi.x {
+                    guard let range = cells[Self.key(SIMD3<Int32>(x, y, z))] else { continue }
                     let first = Int(range.x)
                     let last = first + Int(range.y)
                     for i in first..<last {

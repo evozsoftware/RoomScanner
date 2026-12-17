@@ -41,7 +41,8 @@ struct HelpView: View {
                             "Keeps the color balance fixed from Start to Finish so the photos match each other.")
                     HelpRow("cube.transparent", "Mesh detail",
                             "Standard uses ARKit's smooth live mesh. High rebuilds the shape from the depth frames at "
-                            + "2 cm, Fine at 1 cm (only up to 1.5 m away). Higher detail takes longer at Finish.")
+                            + "2 cm, Fine at 1 cm (mostly from depth up to 1 m away; a large room is built at 2 cm). Higher "
+                            + "detail takes longer at Finish.")
                     HelpRow("scope", "Align photos and depth",
                             "Before texturing, every photo and depth frame is matched to the mesh to undo small "
                             + "tracking drift: texture edges line up and walls don't double.")

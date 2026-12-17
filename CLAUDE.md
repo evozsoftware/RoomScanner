@@ -20,7 +20,10 @@ Personal iOS LiDAR room-scanning app. It won't be published, only installed on t
 - Scan phases: `.ready` runs a tracking-only preview (no scene reconstruction, no keyframes); `start()` begins capture; nothing may record before the user taps Start. `suspend()` / `unsuspend()` free the camera for RoomPlan.
 - RoomPlan: `RoomCaptureViewDelegate` requires NSCoding, so its delegate is a `UIViewController` (`FloorPlanCaptureController`).
 - Heavy work (mesh merge, coloring, export) runs off the main thread via `Task.detached`. `CapturedMesh` is a `Sendable` value type.
-- Keyframes: `session(_:didUpdate frame:)` runs at 60 Hz on main, so keep it cheap and never retain the `ARFrame` (only its pixel buffers, handed to `KeyframeRecorder`: own serial queue, one job in flight, drops frames while busy). Images stay in sensor (landscape) orientation; intrinsics refer to the JPEG's full resolution.
+- Keyframes: `session(_:didUpdate frame:)` runs at 60 Hz on main, so keep it cheap and never retain the `ARFrame` (only its pixel buffers, handed to `KeyframeRecorder`: own serial queue, one job in flight, drops frames while busy). Images stay in sensor (landscape) orientation; intrinsics refer to the image's full resolution (12 MP stills: the high-res frame's own intrinsics).
+- Every keyframe has its own depth camera (`depthTransform`, `depthIntrinsics`): for 12 MP stills it is the triggering video frame, not the photo's pose. Depth tests go through `KeyframeSet.depthSample`, never the photo's projection.
+- The raw capture lives in a `CaptureFolder` (tmp while scanning, `ScanLibrary/<uuid>/capture` when kept). Processing must work from it alone (`ScanProcessor.reprocess`), so anything new that processing needs is written there.
+- Fused meshes are chunked spatially with duplicated border vertices: the photo pipeline expects every chunk's faces to use only its own `vertexRange`.
 - Projection (ARKit camera looks down −Z, +Y up): `pc = inverse(cameraTransform) * pw`, `z = −pc.z`, `u = fx·pc.x/z + cx`, `v = cy − fy·pc.y/z`, with `fx = K[0][0]`, `fy = K[1][1]`, `cx = K[2][0]`, `cy = K[2][1]` (see `KeyframeSet`).
 - Photo colors are stored as sRGB. glTF COLOR_0 and SceneKit vertex colors are linear: convert with `linearVertexColors(for:)`.
 - `TexturedMesh` UVs use the glTF convention (origin top-left, v down) and go unchanged to glTF and SceneKit. OBJ `vt` and ModelIO/USDZ get `1 − v`.
@@ -35,6 +38,9 @@ Personal iOS LiDAR room-scanning app. It won't be published, only installed on t
 - Explicit Start: the app opens in a ready state with mode picker (3D scan / Floor plan), steps, and Help sheet
 - Floor plan mode (RoomPlan): capture, top-view plan with wall lengths, sizes list, floor area; export USDZ / PNG / JSON to Documents/Scans
 - Export sheet with format explanations and Detail (Full / 50% / 25% / 10%): `MeshSimplifier` (QEM, half-edge collapses so vertex attributes and UVs stay exact; boundary and chart-border vertices locked; 3D and UV fold-over checks) runs before writing
+- Capture: 12 MP keyframes (fallback to video frames), white balance lock, depth-frame stream, per-scan capture folder, optional raw capture in the library (size shown, deletable), scan settings sheet, app icon
+- Own processing engine: `PoseRefiner` (ICP alignment of photos and depth frames to ARKit's mesh), High/Fine mesh detail via TSDF fusion + Surface Nets (`FusedMeshBuilder`), processing summary, Reprocess from the raw capture
+- Object mode: Apple Object Capture + on-device photogrammetry → USDZ in Documents/Scans, Quick Look in the Library
 
 ## Planned features (keep the design open for them)
 - None queued. Ask the owner what's next.
