@@ -1,4 +1,5 @@
 import ARKit
+import AVFoundation
 import Combine
 import RealityKit
 import SwiftUI
@@ -13,8 +14,8 @@ enum ScanPhase: Equatable {
     case paused
 }
 
-/// Owns the AR session for the scan screen, tracks the live mesh anchors and picks camera
-/// keyframes for photo coloring.
+/// Owns the AR session for the scan screen, tracks the live mesh anchors, picks camera keyframes
+/// (12 MP stills or video frames) and records the depth-frame stream into the scan's capture folder.
 @MainActor
 final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var phase: ScanPhase = .ready
@@ -22,6 +23,9 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var chunkCount = 0
     @Published private(set) var triangleCount = 0
     @Published private(set) var keyframeCount = 0
+    @Published private(set) var depthFrameCount = 0
+    /// What the photos are, for the status card ("12 MP", "video frames").
+    @Published private(set) var photoSource = ""
     @Published private(set) var errorMessage: String?
     /// Shown in the processing overlay while Finish runs.
     @Published private(set) var processingMessage = "Building mesh…"
@@ -38,14 +42,29 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     /// Live mesh chunks, keyed by anchor id.
     private(set) var meshAnchors: [UUID: ARMeshAnchor] = [:]
 
-    /// Writes keyframes (photo + depth) for coloring the mesh at Finish.
+    /// Writes keyframes (photo + depth) for coloring and texturing the mesh at Finish.
     let recorder = KeyframeRecorder()
+    /// Writes the depth-frame stream for the high-detail mesh and frame alignment.
+    let depthRecorder = DepthFrameRecorder()
+    /// The raw capture of the current scan (in tmp until it is saved with the scan).
+    private(set) var capture = CaptureFolder.makeTemporary()
 
     private weak var arView: ARView?
     private var statsDirty = false
     private var statsTimer: Timer?
     private var lastKeyframe: CameraPose?
     private var previousFrame: CameraPose?
+    private var lastDepthFrame: CameraPose?
+
+    /// 12 MP stills for keyframes: from the setting, switched off after repeated failures.
+    private var useHighRes = false
+    private var highResInFlight = false
+    private var highResFailures = 0
+    private var lockWhiteBalance = false
+    /// Gains locked at Start, restored on Resume so the whole scan has one color balance.
+    private var whiteBalanceGains: AVCaptureDevice.WhiteBalanceGains?
+    /// Bumped for every new capture, so a late 12 MP result of an old scan is dropped.
+    private var captureGeneration = 0
 
     private struct CameraPose {
         let time: TimeInterval
@@ -79,10 +98,15 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         runPreview(options: [.resetTracking, .removeExistingAnchors])
     }
 
-    /// Starts capturing: mesh reconstruction and keyframe photos, from an empty scan.
+    /// Starts capturing: mesh reconstruction, keyframe photos and depth frames, from an empty scan.
     func start() {
         guard phase == .ready else { return }
-        clearCapture()
+        useHighRes = ScanSettings.highResPhotos
+        lockWhiteBalance = ScanSettings.lockWhiteBalance
+        highResFailures = 0
+        // 12 MP stills are bigger and sharper, so fewer of them are kept.
+        clearCapture(maxKeyframes: useHighRes ? 200 : 300)
+        photoSource = useHighRes ? "12 MP" : "video frames"
         runScanning(options: [.removeExistingAnchors, .resetSceneReconstruction])
     }
 
@@ -100,11 +124,12 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
 
     /// Discards the capture and goes back to the ready state (camera preview, waiting for Start).
     func reset() {
-        clearCapture()
+        clearCapture(maxKeyframes: 300)
+        CameraLock.unlock()
         runPreview(options: [.resetTracking, .removeExistingAnchors, .resetSceneReconstruction])
     }
 
-    /// Stops the camera, e.g. while another AR experience (RoomPlan) uses it.
+    /// Stops the camera, e.g. while another capture (RoomPlan, Object Capture) uses it.
     func suspend() {
         guard let arView else { return }
         if phase == .scanning {
@@ -112,6 +137,7 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
             trackingMessage = "Paused"
         }
         arView.session.pause()
+        CameraLock.unlock()
     }
 
     /// Restarts the camera after `suspend()`: the preview when ready, otherwise stays paused.
@@ -120,24 +146,49 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         runPreview(options: [])
     }
 
-    private func clearCapture() {
+    /// Starts a new, empty capture folder and deletes the previous one once its writes are done.
+    private func clearCapture(maxKeyframes: Int) {
         meshAnchors.removeAll()
-        recorder.reset()
+        let old = capture
+        capture = CaptureFolder.makeTemporary()
+        captureGeneration += 1
+        highResInFlight = false
+        whiteBalanceGains = nil
+        recorder.reset(folder: capture.keyframesFolder, maxKeyframes: maxKeyframes)
+        depthRecorder.reset(fileURL: capture.depthFramesURL)
         lastKeyframe = nil
         previousFrame = nil
+        lastDepthFrame = nil
         keyframeCount = 0
+        depthFrameCount = 0
         statsDirty = true
         refreshStats()
+
+        let recorder = self.recorder
+        let depthRecorder = self.depthRecorder
+        Task.detached(priority: .utility) {
+            await recorder.drain()
+            await depthRecorder.drain()
+            try? FileManager.default.removeItem(at: old.url)
+        }
     }
 
-    /// Pauses the session, then merges the mesh anchors and colors them from the keyframes off the
-    /// main thread. Progress goes to `processingMessage` / `processingFraction`.
+    /// Pauses the session, then builds the model off the main thread: ARKit's mesh (or the fused
+    /// high-detail mesh), aligned photos, colors, and texture. Progress goes to `processingMessage` /
+    /// `processingFraction`.
     func finish() async -> CapturedMesh {
         pause()
         processingMessage = "Building mesh…"
         processingFraction = nil
+        // A 12 MP still may still be on its way (up to about 1.5 s).
+        for _ in 0..<30 where highResInFlight {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
         let anchors = Array(meshAnchors.values)
         let keyframes = await recorder.keyframes()
+        await depthRecorder.drain()
+        let capture = self.capture
+        let options = ScanSettings.processingOptions
         let report: ScanProcessor.Report = { [weak self] message, fraction in
             Task { @MainActor in
                 self?.processingMessage = message
@@ -145,7 +196,8 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
             }
         }
         return await Task.detached(priority: .userInitiated) {
-            ScanProcessor.process(anchors: anchors, keyframes: keyframes, report: report)
+            ScanProcessor.process(anchors: anchors, keyframes: keyframes, capture: capture,
+                                  options: options, report: report)
         }.value
     }
 
@@ -186,6 +238,23 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         phase = .scanning
         errorMessage = nil
         trackingMessage = "Initializing — move the phone slowly"
+        if lockWhiteBalance {
+            scheduleWhiteBalanceLock()
+        }
+    }
+
+    /// Locks white balance shortly after the session (re)starts the camera: at the current automatic
+    /// value on Start, at the same gains as before on Resume.
+    private func scheduleWhiteBalanceLock() {
+        let generation = captureGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.phase == .scanning, self.captureGeneration == generation else { return }
+                if let gains = CameraLock.lockWhiteBalance(at: self.whiteBalanceGains) {
+                    self.whiteBalanceGains = gains
+                }
+            }
+        }
     }
 
     private func applyViewOptions() {
@@ -216,39 +285,114 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     private func refreshStats() {
         let photos = recorder.count
         if photos != keyframeCount { keyframeCount = photos }
+        let depthFrames = depthRecorder.count
+        if depthFrames != depthFrameCount { depthFrameCount = depthFrames }
         guard statsDirty else { return }
         statsDirty = false
         chunkCount = meshAnchors.count
         triangleCount = meshAnchors.values.reduce(0) { $0 + $1.geometry.faces.count }
     }
 
-    // MARK: - Keyframes
+    // MARK: - Keyframes and depth frames
 
-    /// Called for every camera frame (60 Hz on the main queue), so it stays cheap: it only copies
-    /// references to the frame's pixel buffers when a keyframe is due.
+    /// Called for every camera frame (60 Hz on the main queue), so it stays cheap: it copies the small
+    /// depth maps and hands pixel buffers to the recorders only when a frame is due.
     private func handleFrame(_ frame: ARFrame) {
         let camera = frame.camera
         let pose = CameraPose(time: frame.timestamp, transform: camera.transform)
         let previous = previousFrame
         previousFrame = pose
         guard phase == .scanning, case .normal = camera.trackingState else { return }
-        guard let blur = keyframeBlur(pose, previous: previous, camera: camera),
-              !recorder.isBusy,
-              let depth = frame.sceneDepth?.depthMap
+
+        recordDepthFrameIfDue(frame, pose: pose)
+
+        guard !highResInFlight, !recorder.isBusy,
+              let blur = keyframeBlur(pose, previous: previous, camera: camera),
+              let depth = Self.depthMap(of: frame)
         else { return }
 
+        if useHighRes, let session = arView?.session {
+            requestHighResKeyframe(session: session, pose: pose, depth: depth, blur: blur,
+                                   exposure: camera.exposureDuration, fx: camera.intrinsics[0][0])
+            return
+        }
         let capture = KeyframeCapture(
             image: frame.capturedImage,
-            depth: depth,
             cameraTransform: camera.transform,
             intrinsics: camera.intrinsics,
             imageWidth: Int(camera.imageResolution.width),
             imageHeight: Int(camera.imageResolution.height),
             timestamp: frame.timestamp,
-            motionBlur: blur
+            motionBlur: blur,
+            depth: depth,
+            isHighResolution: false
         )
         if recorder.submit(capture) {
             lastKeyframe = pose
+        }
+    }
+
+    /// The frame's LiDAR depth and confidence, copied, with the frame's camera.
+    private static func depthMap(of frame: ARFrame) -> DepthMap? {
+        guard let sceneDepth = frame.sceneDepth else { return nil }
+        let camera = frame.camera
+        return DepthMap.capture(depth: sceneDepth.depthMap, confidence: sceneDepth.confidenceMap,
+                                transform: camera.transform, intrinsics: camera.intrinsics,
+                                imageWidth: Int(camera.imageResolution.width),
+                                imageHeight: Int(camera.imageResolution.height),
+                                timestamp: frame.timestamp)
+    }
+
+    /// Asks ARKit for a 12 MP still. The depth map comes from the video frame that triggered it (with
+    /// that frame's pose). After three failures in a row the scan falls back to video frames.
+    private func requestHighResKeyframe(session: ARSession, pose: CameraPose, depth: DepthMap, blur: Float,
+                                        exposure: TimeInterval, fx: Float) {
+        highResInFlight = true
+        let previousKeyframe = lastKeyframe
+        lastKeyframe = pose
+        let generation = captureGeneration
+        session.captureHighResolutionFrame { [weak self] frame, _ in
+            let controller = self
+            // Copy what the keyframe needs right here; the ARFrame itself is not kept.
+            let capture: KeyframeCapture? = frame.map { (frame: ARFrame) -> KeyframeCapture in
+                let camera = frame.camera
+                let exposureScale = Float(camera.exposureDuration / max(exposure, 0.0001))
+                let resolutionScale = camera.intrinsics[0][0] / max(fx, 1)
+                return KeyframeCapture(
+                    image: frame.capturedImage,
+                    cameraTransform: camera.transform,
+                    intrinsics: camera.intrinsics,
+                    imageWidth: Int(camera.imageResolution.width),
+                    imageHeight: Int(camera.imageResolution.height),
+                    timestamp: frame.timestamp,
+                    motionBlur: blur * exposureScale * resolutionScale,
+                    depth: depth,
+                    isHighResolution: true
+                )
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    controller?.finishHighResKeyframe(capture, generation: generation, previous: previousKeyframe)
+                }
+            }
+        }
+    }
+
+    private func finishHighResKeyframe(_ capture: KeyframeCapture?, generation: Int, previous: CameraPose?) {
+        guard generation == captureGeneration else { return }
+        highResInFlight = false
+        guard let capture else {
+            highResFailures += 1
+            lastKeyframe = previous
+            if highResFailures >= 3 {
+                useHighRes = false
+                photoSource = "video frames (12 MP failed)"
+            }
+            return
+        }
+        highResFailures = 0
+        if !recorder.submit(capture) {
+            lastKeyframe = previous
         }
     }
 
@@ -276,6 +420,22 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
             guard blur <= limit else { return nil }
         }
         return blur
+    }
+
+    /// Depth frames: every 0.2 s while the phone moves at least 2 cm or turns 2°, spaced out as the
+    /// stream grows so a long scan stays within the recorder's cap.
+    private func recordDepthFrameIfDue(_ frame: ARFrame, pose: CameraPose) {
+        let interval = 0.2 * (1 + Double(depthRecorder.count) / 600)
+        if let last = lastDepthFrame {
+            guard pose.time - last.time >= interval else { return }
+            let moved = simd_distance(pose.position, last.position)
+            let turned = Self.angle(pose.forward, last.forward)
+            guard moved >= 0.02 || turned >= Self.radians(2) else { return }
+        }
+        guard !depthRecorder.isBusy, let map = Self.depthMap(of: frame) else { return }
+        if depthRecorder.submit(map) {
+            lastDepthFrame = pose
+        }
     }
 
     private static func angle(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {

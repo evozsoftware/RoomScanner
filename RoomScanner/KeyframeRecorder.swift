@@ -4,33 +4,41 @@ import Foundation
 import ImageIO
 import simd
 
-/// Camera data copied out of an ARFrame for one keyframe. It holds the frame's pixel buffers,
-/// never the ARFrame itself.
+/// Camera data copied out of an ARFrame for one keyframe: the photo's pixel buffer (never the ARFrame
+/// itself) and the depth map copied when the keyframe was triggered.
 struct KeyframeCapture: @unchecked Sendable {
     let image: CVPixelBuffer
-    let depth: CVPixelBuffer
+    /// Camera-to-world of the photo.
     let cameraTransform: simd_float4x4
+    /// Intrinsics for imageWidth × imageHeight.
     let intrinsics: simd_float3x3
-    /// The camera's image resolution, which the intrinsics refer to.
     let imageWidth: Int
     let imageHeight: Int
     let timestamp: TimeInterval
     /// Estimated motion blur in full-resolution pixels.
     let motionBlur: Float
+    /// LiDAR depth with its own camera. For a 12 MP still it comes from the video frame that triggered it.
+    let depth: DepthMap
+    /// A 12 MP still (stored as HEIC) rather than a video frame (JPEG).
+    let isHighResolution: Bool
 }
 
-/// A keyframe on disk: a full-resolution JPEG in sensor (landscape) orientation plus the raw
-/// Float32 LiDAR depth map (row-major, meters along the view axis).
+/// A keyframe on disk: a photo in sensor (landscape) orientation plus its LiDAR depth map (DepthMap record).
 struct Keyframe: Identifiable, Sendable {
     let id: Int
     let imageURL: URL
     let depthURL: URL
-    /// Camera-to-world. ARKit camera space: +X right, +Y up, looking down -Z.
-    let cameraTransform: simd_float4x4
+    /// Camera-to-world of the photo. ARKit camera space: +X right, +Y up, looking down -Z.
+    var cameraTransform: simd_float4x4
     /// Pinhole intrinsics for imageWidth × imageHeight (fx = [0][0], fy = [1][1], cx = [2][0], cy = [2][1]).
     let intrinsics: simd_float3x3
     let imageWidth: Int
     let imageHeight: Int
+    /// Camera-to-world of the depth map: the photo's for video frames, the triggering video frame's for
+    /// 12 MP stills.
+    var depthTransform: simd_float4x4
+    /// Depth-map intrinsics at its own resolution: fx, fy, cx, cy.
+    let depthIntrinsics: SIMD4<Float>
     let depthWidth: Int
     let depthHeight: Int
     let timestamp: TimeInterval
@@ -45,14 +53,21 @@ struct Keyframe: Identifiable, Sendable {
     var forward: SIMD3<Float> {
         -SIMD3(cameraTransform.columns.2.x, cameraTransform.columns.2.y, cameraTransform.columns.2.z)
     }
+
+    /// Moves the photo and depth cameras by a world-space correction (photo alignment).
+    func corrected(by correction: simd_float4x4) -> Keyframe {
+        var copy = self
+        copy.cameraTransform = correction * cameraTransform
+        copy.depthTransform = correction * depthTransform
+        return copy
+    }
 }
 
-/// Writes keyframes to a temporary folder per scan on its own serial queue and keeps their metadata
-/// in memory. At most one keyframe is being written at a time; `submit` refuses new ones meanwhile.
+/// Writes keyframes into the scan's capture folder on its own serial queue and keeps their metadata in
+/// memory. At most one keyframe is being written at a time; `submit` refuses new ones meanwhile.
 final class KeyframeRecorder: @unchecked Sendable {
-    /// Past this count, each new keyframe evicts the most redundant one.
-    static let maxKeyframes = 300
     static let jpegQuality = 0.8
+    static let heicQuality = 0.75
 
     private let queue = DispatchQueue(label: "com.DiMi3D.roomscanner.keyframes", qos: .utility)
     private let context = CIContext(options: [.cacheIntermediates: false])
@@ -63,26 +78,27 @@ final class KeyframeRecorder: @unchecked Sendable {
     private var stored: [Keyframe] = []
     private var busy = false
     private var generation = 0
-    private var folder: URL
+    private var folder: URL?
     private var nextID = 0
+    /// Past this count, each new keyframe evicts the most redundant one.
+    private var maxKeyframes = 300
 
     private struct Job {
         let generation: Int
         let folder: URL
         let id: Int
+        let maxKeyframes: Int
     }
 
     init() {
-        let root = KeyframeRecorder.rootDirectory
-        folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let roots = [CaptureFolder.temporaryRoot,
+                     FileManager.default.temporaryDirectory.appendingPathComponent("Keyframes", isDirectory: true)]
         queue.async {
-            // Keyframes left over from earlier launches are stale.
-            try? FileManager.default.removeItem(at: root)
+            // Captures left over from earlier launches are stale (saved scans keep their own copy).
+            for root in roots {
+                try? FileManager.default.removeItem(at: root)
+            }
         }
-    }
-
-    static var rootDirectory: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("Keyframes", isDirectory: true)
     }
 
     var count: Int {
@@ -97,16 +113,29 @@ final class KeyframeRecorder: @unchecked Sendable {
         return busy
     }
 
-    /// Queues a keyframe for writing. Returns false, dropping it, while the previous one is still being written.
+    /// Starts a new keyframe list written into `folder` (nil: record nothing). The previous scan's
+    /// files are not touched; they go away with their capture folder.
+    func reset(folder: URL?, maxKeyframes: Int) {
+        lock.lock()
+        generation += 1
+        self.folder = folder
+        self.maxKeyframes = max(maxKeyframes, 3)
+        stored.removeAll()
+        nextID = 0
+        lock.unlock()
+    }
+
+    /// Queues a keyframe for writing. Returns false, dropping it, while the previous one is still being
+    /// written or no capture folder is set.
     @discardableResult
     func submit(_ capture: KeyframeCapture) -> Bool {
         lock.lock()
-        if busy {
+        guard !busy, let folder else {
             lock.unlock()
             return false
         }
         busy = true
-        let job = Job(generation: generation, folder: folder, id: nextID)
+        let job = Job(generation: generation, folder: folder, id: nextID, maxKeyframes: maxKeyframes)
         nextID += 1
         lock.unlock()
 
@@ -117,7 +146,7 @@ final class KeyframeRecorder: @unchecked Sendable {
             if let keyframe {
                 if job.generation == generation {
                     stored.append(keyframe)
-                    while stored.count > Self.maxKeyframes, let index = Self.mostRedundantIndex(in: stored) {
+                    while stored.count > job.maxKeyframes, let index = Self.mostRedundantIndex(in: stored) {
                         evicted.append(stored.remove(at: index))
                     }
                 } else {
@@ -134,19 +163,6 @@ final class KeyframeRecorder: @unchecked Sendable {
         return true
     }
 
-    /// Drops all keyframes and their files (Reset / New scan).
-    func reset() {
-        lock.lock()
-        generation += 1
-        let oldFolder = folder
-        folder = Self.rootDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        stored.removeAll()
-        lock.unlock()
-        queue.async {
-            try? FileManager.default.removeItem(at: oldFolder)
-        }
-    }
-
     /// All stored keyframes, once the write in flight (if any) has finished.
     func keyframes() async -> [Keyframe] {
         await withCheckedContinuation { continuation in
@@ -159,22 +175,47 @@ final class KeyframeRecorder: @unchecked Sendable {
         }
     }
 
+    /// Returns once the write in flight (if any) has finished.
+    func drain() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                continuation.resume()
+            }
+        }
+    }
+
     // MARK: - Writing (on `queue`)
 
     private func write(_ capture: KeyframeCapture, id: Int, to folder: URL) -> Keyframe? {
         let name = String(format: "kf_%04d", id)
-        let imageURL = folder.appendingPathComponent(name + ".jpg")
-        let depthURL = folder.appendingPathComponent(name + ".depth")
+        let depthURL = folder.appendingPathComponent(name + ".dmap")
+        let jpegURL = folder.appendingPathComponent(name + ".jpg")
+        let heicURL = folder.appendingPathComponent(name + ".heic")
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            guard let depthSize = try Self.writeDepth(capture.depth, to: depthURL) else { return nil }
+            guard let depthData = capture.depth.encoded() else { return nil }
+            try depthData.write(to: depthURL)
 
             let width = CVPixelBufferGetWidth(capture.image)
             let height = CVPixelBufferGetHeight(capture.image)
             let image = CIImage(cvPixelBuffer: capture.image)
             let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-            try context.writeJPEGRepresentation(of: image, to: imageURL, colorSpace: colorSpace,
-                                                options: [quality: Self.jpegQuality])
+            var imageURL = jpegURL
+            if capture.isHighResolution {
+                // HEIC keeps 12 MP stills at about half the size of a JPEG; fall back to JPEG if it fails.
+                do {
+                    try context.writeHEIFRepresentation(of: image, to: heicURL, format: .RGBA8,
+                                                        colorSpace: colorSpace,
+                                                        options: [quality: Self.heicQuality])
+                    imageURL = heicURL
+                } catch {
+                    try context.writeJPEGRepresentation(of: image, to: jpegURL, colorSpace: colorSpace,
+                                                        options: [quality: Self.jpegQuality])
+                }
+            } else {
+                try context.writeJPEGRepresentation(of: image, to: jpegURL, colorSpace: colorSpace,
+                                                    options: [quality: Self.jpegQuality])
+            }
 
             // The intrinsics refer to the camera's image resolution; rescale them if the buffer differs.
             var intrinsics = capture.intrinsics
@@ -188,6 +229,7 @@ final class KeyframeRecorder: @unchecked Sendable {
                 intrinsics[2][1] *= sy
             }
 
+            let depth = capture.depth
             return Keyframe(
                 id: id,
                 imageURL: imageURL,
@@ -196,34 +238,19 @@ final class KeyframeRecorder: @unchecked Sendable {
                 intrinsics: intrinsics,
                 imageWidth: width,
                 imageHeight: height,
-                depthWidth: depthSize.width,
-                depthHeight: depthSize.height,
+                depthTransform: depth.transform,
+                depthIntrinsics: SIMD4<Float>(depth.fx, depth.fy, depth.cx, depth.cy),
+                depthWidth: depth.width,
+                depthHeight: depth.height,
                 timestamp: capture.timestamp,
                 motionBlur: capture.motionBlur
             )
         } catch {
-            try? FileManager.default.removeItem(at: imageURL)
+            try? FileManager.default.removeItem(at: jpegURL)
+            try? FileManager.default.removeItem(at: heicURL)
             try? FileManager.default.removeItem(at: depthURL)
             return nil
         }
-    }
-
-    /// Writes a Float32 depth buffer as tightly packed rows. Returns its size, or nil for another pixel format.
-    private static func writeDepth(_ buffer: CVPixelBuffer, to url: URL) throws -> (width: Int, height: Int)? {
-        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_DepthFloat32 else { return nil }
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
-        let width = CVPixelBufferGetWidth(buffer)
-        let height = CVPixelBufferGetHeight(buffer)
-        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
-        guard width > 0, height > 0, rowBytes >= width * 4 else { return nil }
-        var data = Data(capacity: width * height * 4)
-        for y in 0..<height {
-            data.append(base.advanced(by: y * rowBytes).assumingMemoryBound(to: UInt8.self), count: width * 4)
-        }
-        try data.write(to: url)
-        return (width, height)
     }
 
     // MARK: - Eviction

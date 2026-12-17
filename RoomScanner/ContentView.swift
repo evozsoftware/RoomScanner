@@ -44,8 +44,10 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .mesh:
             return [
                 "Stand in the room and tap Start. Nothing is recorded before that.",
-                "Walk slowly along the walls. Point the phone at walls, floor, ceiling, and furniture from 0.5–3 m away.",
-                "The colored overlay shows what is captured. Fill the gaps, then tap Finish.",
+                "Walk slowly along the walls in one pass. Point the phone at walls, floor, ceiling, and furniture "
+                    + "from 0.5–3 m away.",
+                "The colored overlay shows what is captured. Fill the gaps without sweeping over finished areas "
+                    + "again, then tap Finish.",
             ]
         case .floorPlan:
             return [
@@ -74,6 +76,7 @@ struct ScanView: View {
     @State private var showLibrary = false
     @State private var showHelp = false
     @State private var showFloorPlan = false
+    @State private var showSettings = false
     @State private var confirmStartOver = false
     @AppStorage("captureMode") private var captureMode: CaptureMode = .mesh
 
@@ -103,6 +106,7 @@ struct ScanView: View {
         .fullScreenCover(item: $result) { mesh in
             ResultView(
                 mesh: mesh,
+                capture: scanner.capture,
                 mode: .afterScan(
                     onContinue: {
                         result = nil
@@ -133,6 +137,7 @@ struct ScanView: View {
             VStack(spacing: 8) {
                 if scanner.phase == .ready {
                     iconButton("books.vertical", label: "Library", isOn: true) { showLibrary = true }
+                    iconButton("gearshape", label: "Settings", isOn: true) { showSettings = true }
                 } else {
                     iconButton("square.grid.3x3", label: "Overlay", isOn: scanner.showWireframe) {
                         scanner.showWireframe.toggle()
@@ -147,6 +152,9 @@ struct ScanView: View {
         .sheet(isPresented: $showHelp) {
             HelpView()
         }
+        .sheet(isPresented: $showSettings) {
+            ScanSettingsView()
+        }
     }
 
     private var statusCard: some View {
@@ -154,7 +162,8 @@ struct ScanView: View {
             Text(scanner.trackingMessage)
                 .font(.subheadline.weight(.semibold))
             Label("\(scanner.triangleCount.formatted()) triangles", systemImage: "cube")
-            Label("\(scanner.keyframeCount) photos for color", systemImage: "camera")
+            Label("\(scanner.keyframeCount) photos (\(scanner.photoSource))", systemImage: "camera")
+            Label("\(scanner.depthFrameCount) depth frames", systemImage: "square.3.layers.3d.down.right")
             if let error = scanner.errorMessage {
                 Text(error)
                     .foregroundStyle(.red)

@@ -10,6 +10,7 @@ struct LibraryView: View {
     @State private var loadingID: UUID?
     @State private var renameTarget: RenameTarget?
     @State private var renameText = ""
+    @State private var captureToDelete: SavedScan?
 
     enum RenameTarget: Identifiable {
         case scan(SavedScan)
@@ -53,6 +54,11 @@ struct LibraryView: View {
                             Button { beginRename(.scan(scan), current: scan.name) } label: {
                                 Label("Rename", systemImage: "pencil")
                             }
+                            if scan.captureBytes != nil {
+                                Button(role: .destructive) { captureToDelete = scan } label: {
+                                    Label("Delete raw capture", systemImage: "archivebox")
+                                }
+                            }
                             Button(role: .destructive) { store.delete(scan) } label: {
                                 Label("Delete", systemImage: "trash")
                             }
@@ -62,7 +68,8 @@ struct LibraryView: View {
                     Text("Saved scans")
                 } footer: {
                     Text("Tap a scan to open it with its colors and texture, measure, or export again. "
-                         + "Swipe left or press and hold to rename or delete.")
+                         + "Swipe left or press and hold to rename or delete. Scans with a raw capture can be "
+                         + "reprocessed with other settings; press and hold to delete the raw capture and free space.")
                 }
 
                 Section {
@@ -114,6 +121,18 @@ struct LibraryView: View {
                     .environmentObject(store)
             }
         }
+        .confirmationDialog("Delete the raw capture?",
+                            isPresented: Binding(get: { captureToDelete != nil },
+                                                 set: { if !$0 { captureToDelete = nil } }),
+                            titleVisibility: .visible) {
+            Button("Delete raw capture", role: .destructive) {
+                if let scan = captureToDelete { store.deleteCapture(of: scan) }
+                captureToDelete = nil
+            }
+            Button("Cancel", role: .cancel) { captureToDelete = nil }
+        } message: {
+            Text("The scan stays in the library, but it can no longer be reprocessed. This can't be undone.")
+        }
         .alert("Library error",
                isPresented: Binding(get: { store.errorMessage != nil },
                                     set: { if !$0 { store.errorMessage = nil } })) {
@@ -140,6 +159,12 @@ struct LibraryView: View {
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
+                if let bytes = scan.captureBytes {
+                    Label("Raw capture · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))",
+                          systemImage: "archivebox")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer()
             if loadingID == scan.id {

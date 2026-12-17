@@ -18,12 +18,36 @@ struct HelpView: View {
                             + "Its colors are the surface types ARKit recognizes.")
                     HelpRow("cube.transparent", "Occlusion",
                             "Hides the overlay behind real objects, which makes gaps easier to judge.")
+                    HelpRow("arrow.triangle.turn.up.right.circle", "One pass",
+                            "Cover each area once and keep moving. Sweeping over finished areas again adds little "
+                            + "and can leave double edges where tracking drifted.")
                     HelpRow("camera", "Photos",
-                            "While you scan, the app keeps up to about 300 sharp photos automatically. "
-                            + "They color and texture the model at Finish.")
+                            "While you scan, the app keeps the sharpest photos automatically: up to 200 12 MP stills "
+                            + "or 300 video frames. They color and texture the model at Finish.")
+                    HelpRow("square.3.layers.3d.down.right", "Depth frames",
+                            "Several times a second the app also saves the LiDAR depth image. High and Fine mesh "
+                            + "detail are rebuilt from these, and photo alignment uses them.")
                     HelpRow("pause.fill", "Pause, Start over, Finish",
                             "Pause keeps everything captured so far. Start over deletes it. Finish builds the model; "
                             + "from the result you can continue scanning to fill holes.")
+                }
+
+                Section("Settings (gear button)") {
+                    HelpRow("camera.aperture", "12 MP photos",
+                            "Full-resolution stills instead of video frames for a sharper texture, mostly in small "
+                            + "rooms and up close. If 12 MP fails on your phone, the scan switches to video frames "
+                            + "by itself and the status card says so.")
+                    HelpRow("circle.lefthalf.striped.horizontal", "Lock white balance",
+                            "Keeps the color balance fixed from Start to Finish so the photos match each other.")
+                    HelpRow("cube.transparent", "Mesh detail",
+                            "Standard uses ARKit's smooth live mesh. High rebuilds the shape from the depth frames at "
+                            + "2 cm, Fine at 1 cm (only up to 1.5 m away). Higher detail takes longer at Finish.")
+                    HelpRow("scope", "Align photos and depth",
+                            "Before texturing, every photo and depth frame is matched to the mesh to undo small "
+                            + "tracking drift: texture edges line up and walls don't double.")
+                    HelpRow("archivebox", "Keep raw capture",
+                            "Saves the photos and depth frames with the scan so it can be reprocessed later. "
+                            + "Uses 100–400 MB per scan.")
                 }
 
                 Section("Viewing the result") {
@@ -75,6 +99,9 @@ struct HelpView: View {
                     HelpRow("books.vertical", "Saved scans",
                             "Save a result to reopen it later with its colors and texture, rename, or delete it. "
                             + "The library also lists exported files.")
+                    HelpRow("archivebox", "Raw capture",
+                            "Scans saved with their raw capture show its size. Press and hold a scan to delete the "
+                            + "raw capture and free space; the scan itself stays.")
                 }
             }
             .navigationTitle("How it works")

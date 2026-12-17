@@ -10,6 +10,8 @@ struct SavedScan: Identifiable, Codable, Hashable, Sendable {
     let width: Float
     let height: Float
     let depth: Float
+    /// Size of the raw capture kept with the scan for reprocessing; nil when there is none.
+    var captureBytes: Int64? = nil
 
     var sizeDescription: String {
         String(format: "%.2f × %.2f × %.2f m", Double(width), Double(depth), Double(height))
@@ -27,8 +29,9 @@ struct ExportedFile: Identifiable, Hashable, Sendable {
     var name: String { url.lastPathComponent }
 }
 
-/// Saved scans live in Application Support/ScanLibrary/<uuid>/{scan.json, mesh.bin, atlas.jpg}
-/// (atlas.jpg only for textured scans). Exports live in Documents/Scans (visible in the Files app).
+/// Saved scans live in Application Support/ScanLibrary/<uuid>/{scan.json, mesh.bin, atlas.jpg, capture/}
+/// (atlas.jpg only for textured scans, capture/ only when the raw capture was kept, see CaptureFolder).
+/// Exports live in Documents/Scans (visible in the Files app).
 @MainActor
 final class ScanStore: ObservableObject {
     @Published private(set) var scans: [SavedScan] = []
@@ -38,6 +41,7 @@ final class ScanStore: ObservableObject {
     nonisolated private static let metadataName = "scan.json"
     nonisolated private static let meshName = "mesh.bin"
     nonisolated private static let atlasName = "atlas.jpg"
+    nonisolated private static let captureName = "capture"
 
     init() {
         refresh()
@@ -124,11 +128,13 @@ final class ScanStore: ObservableObject {
         return "Room \(formatter.string(from: date))"
     }
 
+    /// Saves the mesh (and its texture). With `capture`, the raw capture is copied along so the scan can
+    /// be reprocessed later; APFS clones the files, so this is quick.
     @discardableResult
-    func save(_ mesh: CapturedMesh, name: String) async throws -> SavedScan {
+    func save(_ mesh: CapturedMesh, name: String, capture: CaptureFolder? = nil) async throws -> SavedScan {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let size = mesh.size
-        let scan = SavedScan(
+        let base = SavedScan(
             id: UUID(),
             name: trimmed.isEmpty ? Self.defaultName() : trimmed,
             date: Date(),
@@ -138,18 +144,85 @@ final class ScanStore: ObservableObject {
             height: size.y,
             depth: size.z
         )
-        try await Task.detached(priority: .userInitiated) {
-            let folder = try Self.folder(for: scan.id)
+        let scan = try await Task.detached(priority: .userInitiated) { () throws -> SavedScan in
+            let folder = try Self.folder(for: base.id)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             if let textured = mesh.textured {
                 try textured.atlasJPEG.write(to: folder.appendingPathComponent(Self.atlasName), options: .atomic)
             }
             try mesh.archived().write(to: folder.appendingPathComponent(Self.meshName), options: .atomic)
-            try Self.makeEncoder().encode(scan).write(to: folder.appendingPathComponent(Self.metadataName),
-                                                      options: .atomic)
+            var saved = base
+            if let capture, capture.isComplete {
+                let destination = folder.appendingPathComponent(Self.captureName, isDirectory: true)
+                do {
+                    try FileManager.default.copyItem(at: capture.url, to: destination)
+                    saved.captureBytes = CaptureFolder.byteCount(of: destination)
+                } catch {
+                    try? FileManager.default.removeItem(at: destination)
+                }
+            }
+            try Self.makeEncoder().encode(saved).write(to: folder.appendingPathComponent(Self.metadataName),
+                                                       options: .atomic)
+            return saved
         }.value
         refresh()
         return scan
+    }
+
+    /// Replaces a saved scan's mesh and texture (after reprocessing); name, date, and raw capture stay.
+    @discardableResult
+    func replaceMesh(of scan: SavedScan, with mesh: CapturedMesh) async throws -> SavedScan {
+        let size = mesh.size
+        let updated = SavedScan(
+            id: scan.id,
+            name: scan.name,
+            date: scan.date,
+            vertexCount: mesh.vertexCount,
+            triangleCount: mesh.triangleCount,
+            width: size.x,
+            height: size.y,
+            depth: size.z,
+            captureBytes: scan.captureBytes
+        )
+        try await Task.detached(priority: .userInitiated) {
+            let folder = try Self.folder(for: updated.id)
+            let atlasURL = folder.appendingPathComponent(Self.atlasName)
+            if let textured = mesh.textured {
+                try textured.atlasJPEG.write(to: atlasURL, options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: atlasURL)
+            }
+            try mesh.archived().write(to: folder.appendingPathComponent(Self.meshName), options: .atomic)
+            try Self.makeEncoder().encode(updated).write(to: folder.appendingPathComponent(Self.metadataName),
+                                                         options: .atomic)
+        }.value
+        refresh()
+        return updated
+    }
+
+    /// The raw capture kept with a saved scan, if it is there and complete.
+    nonisolated static func captureFolder(for id: UUID) -> CaptureFolder? {
+        guard let directory = try? Self.folder(for: id) else { return nil }
+        let capture = CaptureFolder(url: directory.appendingPathComponent(Self.captureName, isDirectory: true))
+        return capture.isComplete ? capture : nil
+    }
+
+    /// Deletes a saved scan's raw capture to free space; the scan itself stays.
+    func deleteCapture(of scan: SavedScan) {
+        do {
+            let folder = try Self.folder(for: scan.id)
+            let capture = folder.appendingPathComponent(Self.captureName, isDirectory: true)
+            if FileManager.default.fileExists(atPath: capture.path) {
+                try FileManager.default.removeItem(at: capture)
+            }
+            var updated = scan
+            updated.captureBytes = nil
+            try Self.makeEncoder().encode(updated).write(to: folder.appendingPathComponent(Self.metadataName),
+                                                         options: .atomic)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        refresh()
     }
 
     func loadMesh(for scan: SavedScan) async throws -> CapturedMesh {

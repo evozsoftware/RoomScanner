@@ -1,7 +1,8 @@
 import Foundation
 import simd
 
-/// Projection data for one keyframe at its full image resolution.
+/// Projection data for one keyframe: the photo's camera at its full image resolution and the camera of
+/// its depth map (the same pose for video frames, the triggering video frame's for 12 MP stills).
 /// Pixel coordinates: u to the right, v down, origin at the top-left corner of the image.
 struct KeyframeCamera: Sendable {
     let worldToCamera: simd_float4x4
@@ -12,11 +13,13 @@ struct KeyframeCamera: Sendable {
     let cy: Float
     let width: Float
     let height: Float
+    let depthWorldToCamera: simd_float4x4
+    let depthFx: Float
+    let depthFy: Float
+    let depthCx: Float
+    let depthCy: Float
     let depthWidth: Int
     let depthHeight: Int
-    /// Depth-map pixels per image pixel.
-    let depthScaleX: Float
-    let depthScaleY: Float
     /// Start of this keyframe's depth map in the shared depth buffer.
     let depthOffset: Int
 }
@@ -32,11 +35,12 @@ final class KeyframeSet: @unchecked Sendable {
     let cameras: [KeyframeCamera]
     /// Six planes per keyframe (xyz = normal, w = offset), inside when dot(xyz, p) + w >= 0.
     private let planes: [SIMD4<Float>]
+    /// Meters, 0 where there is no depth.
     private let depthValues: UnsafeMutableBufferPointer<Float>
 
     var count: Int { cameras.count }
 
-    /// Loads the depth maps. Keyframes whose depth file is missing or short are skipped.
+    /// Loads the depth maps. Keyframes whose depth file is missing or doesn't match are skipped.
     /// Returns nil when none could be loaded.
     init?(keyframes input: [Keyframe]) {
         let total = input.reduce(0) { $0 + max(0, $1.depthWidth * $1.depthHeight) }
@@ -51,10 +55,13 @@ final class KeyframeSet: @unchecked Sendable {
         for keyframe in input {
             let n = keyframe.depthWidth * keyframe.depthHeight
             guard n > 0, keyframe.imageWidth > 0, keyframe.imageHeight > 0,
-                  let data = try? Data(contentsOf: keyframe.depthURL), data.count >= n * 4
+                  let data = try? Data(contentsOf: keyframe.depthURL),
+                  let map = DepthMap.decode(data),
+                  map.width == keyframe.depthWidth, map.height == keyframe.depthHeight
             else { continue }
-            let slice = UnsafeMutableBufferPointer(rebasing: buffer[offset..<(offset + n)])
-            guard data.copyBytes(to: slice) == n * 4 else { continue }
+            for i in 0..<n {
+                buffer[offset + i] = map.meters(at: i)
+            }
             let camera = KeyframeSet.makeCamera(keyframe, depthOffset: offset)
             kept.append(keyframe)
             cameras.append(camera)
@@ -90,7 +97,7 @@ final class KeyframeSet: @unchecked Sendable {
         return true
     }
 
-    /// Projects a world point into keyframe k. Returns (u, v) in full-resolution pixels and
+    /// Projects a world point into keyframe k's photo. Returns (u, v) in full-resolution pixels and
     /// z = distance along the view axis, or nil if it is outside the near/far range.
     @inline(__always)
     func project(_ p: SIMD3<Float>, view k: Int) -> SIMD3<Float>? {
@@ -101,13 +108,23 @@ final class KeyframeSet: @unchecked Sendable {
         return SIMD3<Float>(cam.fx * c.x / z + cam.cx, cam.cy - cam.fy * c.y / z, z)
     }
 
-    /// LiDAR depth at full-resolution pixel (u, v) of keyframe k (nearest sample). u and v must be finite.
+    /// The LiDAR depth where p lands in keyframe k's depth map (nearest sample, clamped to the map's
+    /// edge) and p's distance along that depth camera's view axis. Nil behind the camera or where the
+    /// map has no depth.
     @inline(__always)
-    func depth(view k: Int, u: Float, v: Float) -> Float {
+    func depthSample(_ p: SIMD3<Float>, view k: Int) -> (z: Float, depth: Float)? {
         let cam = cameras[k]
-        let x = min(max(Int(u * cam.depthScaleX), 0), cam.depthWidth - 1)
-        let y = min(max(Int(v * cam.depthScaleY), 0), cam.depthHeight - 1)
-        return depthValues[cam.depthOffset + y * cam.depthWidth + x]
+        let c = cam.depthWorldToCamera * SIMD4<Float>(p.x, p.y, p.z, 1)
+        let z = -c.z
+        guard z > Self.near else { return nil }
+        let u = cam.depthFx * c.x / z + cam.depthCx
+        let v = cam.depthCy - cam.depthFy * c.y / z
+        guard u.isFinite, v.isFinite else { return nil }
+        let x = Int(min(max(u, 0), Float(cam.depthWidth - 1)))
+        let y = Int(min(max(v, 0), Float(cam.depthHeight - 1)))
+        let d = depthValues[cam.depthOffset + y * cam.depthWidth + x]
+        guard d > 0 else { return nil }
+        return (z, d)
     }
 
     /// The projection of p into keyframe k when it lands inside the image (minus `margin` pixels)
@@ -119,8 +136,9 @@ final class KeyframeSet: @unchecked Sendable {
         guard q.x >= margin, q.y >= margin, q.x <= cam.width - margin, q.y <= cam.height - margin else {
             return nil
         }
-        let d = depth(view: k, u: q.x, v: q.y)
-        guard d > 0, abs(q.z - d) <= Self.depthTolerance(q.z) else { return nil }
+        guard let sample = depthSample(p, view: k),
+              abs(sample.z - sample.depth) <= Self.depthTolerance(sample.z)
+        else { return nil }
         return q
     }
 
@@ -135,8 +153,7 @@ final class KeyframeSet: @unchecked Sendable {
     private static func makeCamera(_ keyframe: Keyframe, depthOffset: Int) -> KeyframeCamera {
         let k = keyframe.intrinsics
         let t = keyframe.cameraTransform
-        let width = Float(keyframe.imageWidth)
-        let height = Float(keyframe.imageHeight)
+        let d = keyframe.depthIntrinsics
         return KeyframeCamera(
             worldToCamera: t.inverse,
             position: SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z),
@@ -144,12 +161,15 @@ final class KeyframeSet: @unchecked Sendable {
             fy: k[1][1],
             cx: k[2][0],
             cy: k[2][1],
-            width: width,
-            height: height,
+            width: Float(keyframe.imageWidth),
+            height: Float(keyframe.imageHeight),
+            depthWorldToCamera: keyframe.depthTransform.inverse,
+            depthFx: d.x,
+            depthFy: d.y,
+            depthCx: d.z,
+            depthCy: d.w,
             depthWidth: keyframe.depthWidth,
             depthHeight: keyframe.depthHeight,
-            depthScaleX: Float(keyframe.depthWidth) / width,
-            depthScaleY: Float(keyframe.depthHeight) / height,
             depthOffset: depthOffset
         )
     }

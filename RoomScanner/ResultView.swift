@@ -9,6 +9,8 @@ struct ResultView: View {
     }
 
     let mesh: CapturedMesh
+    /// The raw capture behind the mesh (photos, depth frames, ARKit mesh), when it is available.
+    let capture: CaptureFolder?
     let mode: Mode
 
     @EnvironmentObject private var store: ScanStore
@@ -24,8 +26,9 @@ struct ResultView: View {
     @State private var showExport = false
     @State private var showHelp = false
 
-    init(mesh: CapturedMesh, mode: Mode) {
+    init(mesh: CapturedMesh, capture: CaptureFolder? = nil, mode: Mode) {
         self.mesh = mesh
+        self.capture = capture
         self.mode = mode
         _options = State(initialValue: MeshPreviewOptions(colorMode: mesh.defaultColorMode))
     }
@@ -135,9 +138,10 @@ struct ResultView: View {
         guard !isSaving else { return }
         isSaving = true
         let name = saveName
+        let keptCapture = ScanSettings.keepRawCapture ? capture : nil
         Task {
             do {
-                let scan = try await store.save(mesh, name: name)
+                let scan = try await store.save(mesh, name: name, capture: keptCapture)
                 savedName = scan.name
             } catch {
                 saveError = error.localizedDescription

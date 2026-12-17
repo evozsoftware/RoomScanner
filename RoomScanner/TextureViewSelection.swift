@@ -166,11 +166,9 @@ enum TextureViewSelection {
         guard distance >= 0.05 else { return nil }
         let facing = simd_dot(normal, toCamera) / distance
         guard facing >= minFacing else { return nil }
-        if let q = views.project(centroid, view: k) {
-            let depth = views.depth(view: k, u: q.x, v: q.y)
-            if depth > 0 && abs(q.z - depth) > 3 * KeyframeSet.depthTolerance(q.z) {
-                return nil
-            }
+        if let sample = views.depthSample(centroid, view: k),
+           abs(sample.z - sample.depth) > 3 * KeyframeSet.depthTolerance(sample.z) {
+            return nil
         }
         let e1x = qb.x - qa.x
         let e1y = qb.y - qa.y
