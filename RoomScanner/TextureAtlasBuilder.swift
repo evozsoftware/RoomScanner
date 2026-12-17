@@ -5,35 +5,31 @@ import simd
 
 /// Builds a photo texture atlas for the scan from the keyframes.
 ///
-/// 1. Every triangle lists the keyframes that see all three corners (inside the photo with a margin,
-///    consistent with the LiDAR depth) and face it, scored by facing × projected pixel area × sharpness.
-/// 2. A few smoothing passes move triangles to a keyframe their neighbors use when it is nearly as
-///    good, so neighbors share photos and there are fewer seams.
-/// 3. Charts are connected triangles (sharing a vertex) with the same keyframe; their UVs are the
-///    triangles' projected pixel positions in that photo.
+/// 1. Vertices at the same position are welded (ARKit's mesh chunks don't share vertices), so
+///    neighboring triangles in different chunks count as neighbors.
+/// 2. `TextureViewSelection` picks one keyframe per triangle: a good view that the neighbors use too,
+///    with tiny patches merged into their surroundings.
+/// 3. Charts are connected triangles with the same keyframe; their UVs are the triangles' projected
+///    pixel positions in that photo.
 /// 4. The chart boxes are shelf-packed with gutters into one square atlas, at a global scale found by
 ///    binary search (full resolution if it fits 4096², otherwise up to 8192²), and each box is copied
 ///    from its photo with the photo's exposure gain applied.
-/// 5. Triangles no photo sees get a small patch of their vertex color.
+/// 5. `SeamLeveler` evens out the color steps where charts from different photos meet.
+/// 6. Triangles no photo sees get a small patch of their vertex color.
 enum TextureAtlasBuilder {
-    static let candidatesPerFace = 4
-    /// Corners must project at least this many pixels inside the photo.
-    static let cornerMargin: Float = 6
-    static let minFacing: Float = 0.3
     /// Atlas pixels of real photo kept around every chart so filtering and mipmaps don't bleed.
     static let gutter = 3
-    static let smoothingPasses = 3
-    /// Weight of agreeing with the neighbors' keyframe against view quality (0 = no smoothing).
-    static let smoothness: Float = 0.6
-    /// While smoothing, a face never moves to a view worse than this fraction of its best one.
-    static let minRelativeScore: Float = 0.35
     static let minScale: Float = 0.05
     /// When the charts fit 4096² at this scale or more, 4096² is used instead of 8192².
     static let preferredMinScale: Float = 0.85
     static let maxAtlasSize = 8192
     /// Size of one color patch for faces no photo sees.
     static let paletteBlock = 4
+    /// Color levels per channel of those patches.
+    static let paletteLevels = 31
     static let jpegQuality = 0.85
+    /// Vertices closer than this (meters) count as the same point.
+    static let weldTolerance: Float = 0.008
 
     private struct Chart {
         let keyframe: Int
@@ -63,104 +59,11 @@ enum TextureAtlasBuilder {
         let indices = mesh.indices
         guard normals.count == vertexCount, indices.allSatisfy({ Int($0) < vertexCount }) else { return nil }
         let chunks = mesh.processingChunks
-        let m = candidatesPerFace
-        let sharpness: [Float] = views.keyframes.map { 1 / (1 + max(0, $0.motionBlur) / 4) }
 
-        // 1. Candidate keyframes per face, best first.
-        let candView = UnsafeMutableBufferPointer<Int32>.allocate(capacity: faceCount * m)
-        let candScore = UnsafeMutableBufferPointer<Float>.allocate(capacity: faceCount * m)
-        candView.initialize(repeating: -1)
-        candScore.initialize(repeating: 0)
-        defer {
-            candView.deallocate()
-            candScore.deallocate()
-        }
-        let selection = ProgressCounter(total: chunks.count, from: 0, to: 0.4, report: progress)
-        DispatchQueue.concurrentPerform(iterations: chunks.count) { c in
-            defer { selection.advance() }
-            let chunk = chunks[c]
-            guard !chunk.faceRange.isEmpty else { return }
-            let candidates = (0..<viewCount).filter {
-                views.intersects(view: $0, boundsMin: chunk.boundsMin, boundsMax: chunk.boundsMax)
-            }
-            guard !candidates.isEmpty else { return }
-            scoreFaces(in: chunk, candidates: candidates, views: views, positions: positions, normals: normals,
-                       indices: indices, sharpness: sharpness, candView: candView, candScore: candScore)
-        }
-
-        // 2. Vertex → faces adjacency, then smoothing.
-        var adjacencyStartBuilder = [Int32](repeating: 0, count: vertexCount + 1)
-        for index in indices {
-            adjacencyStartBuilder[Int(index) + 1] += 1
-        }
-        for v in 0..<vertexCount {
-            adjacencyStartBuilder[v + 1] += adjacencyStartBuilder[v]
-        }
-        var adjacencyBuilder = [Int32](repeating: 0, count: indices.count)
-        var cursor = adjacencyStartBuilder
-        for f in 0..<faceCount {
-            for corner in 0..<3 {
-                let v = Int(indices[f * 3 + corner])
-                adjacencyBuilder[Int(cursor[v])] = Int32(f)
-                cursor[v] += 1
-            }
-        }
-        let adjacencyStart = adjacencyStartBuilder
-        let adjacency = adjacencyBuilder
-
-        var labels = [Int32](repeating: -1, count: faceCount)
-        for f in 0..<faceCount {
-            labels[f] = candView[f * m]
-        }
-        let next = UnsafeMutableBufferPointer<Int32>.allocate(capacity: faceCount)
-        next.initialize(repeating: -1)
-        defer { next.deallocate() }
-        let smoothing = ProgressCounter(total: smoothingPasses * chunks.count, from: 0.4, to: 0.5, report: progress)
-        for _ in 0..<smoothingPasses {
-            let current = labels
-            for f in 0..<faceCount {
-                next[f] = current[f]
-            }
-            DispatchQueue.concurrentPerform(iterations: chunks.count) { c in
-                defer { smoothing.advance() }
-                var neighborLabels: [Int32] = []
-                neighborLabels.reserveCapacity(64)
-                for f in chunks[c].faceRange where current[f] >= 0 {
-                    neighborLabels.removeAll(keepingCapacity: true)
-                    for corner in 0..<3 {
-                        let v = Int(indices[f * 3 + corner])
-                        for t in Int(adjacencyStart[v])..<Int(adjacencyStart[v + 1]) {
-                            let g = Int(adjacency[t])
-                            if g != f, current[g] >= 0 {
-                                neighborLabels.append(current[g])
-                            }
-                        }
-                    }
-                    guard !neighborLabels.isEmpty else { continue }
-                    let base = f * m
-                    let best = candScore[base]
-                    guard best > 0 else { continue }
-                    var bestValue = -Float.greatestFiniteMagnitude
-                    var bestLabel = current[f]
-                    for j in 0..<m {
-                        let k = candView[base + j]
-                        if k < 0 { break }
-                        let quality = candScore[base + j] / best
-                        if quality < minRelativeScore { break }
-                        var agree = 0
-                        for label in neighborLabels where label == k {
-                            agree += 1
-                        }
-                        let value = quality + smoothness * Float(agree) / Float(neighborLabels.count)
-                        if value > bestValue {
-                            bestValue = value
-                            bestLabel = k
-                        }
-                    }
-                    next[f] = bestLabel
-                }
-            }
-            labels = Array(next)
+        // 1–2. Welded neighbors, then one keyframe per face.
+        let adjacency = WeldedAdjacency(positions: positions, indices: indices, tolerance: weldTolerance)
+        let labels = TextureViewSelection.select(mesh, views: views, adjacency: adjacency) { value in
+            progress(value * 0.45)
         }
 
         // 3. Charts: connected faces with the same keyframe.
@@ -176,16 +79,11 @@ enum TextureAtlasBuilder {
             chartOf[f] = id
             stack.append(Int32(f))
             while let g = stack.popLast() {
-                let face = Int(g)
                 chartFaces.append(g)
-                for corner in 0..<3 {
-                    let v = Int(indices[face * 3 + corner])
-                    for t in Int(adjacencyStart[v])..<Int(adjacencyStart[v + 1]) {
-                        let h = Int(adjacency[t])
-                        if chartOf[h] < 0, labels[h] == k {
-                            chartOf[h] = id
-                            stack.append(Int32(h))
-                        }
+                adjacency.forEachNeighbor(of: Int(g)) { h in
+                    if chartOf[h] < 0 && labels[h] == k {
+                        chartOf[h] = id
+                        stack.append(Int32(h))
                     }
                 }
             }
@@ -193,13 +91,12 @@ enum TextureAtlasBuilder {
         }
 
         // Corner positions in the chosen photo (full-resolution pixels).
-        let finalLabels = labels
         let cornerUV = UnsafeMutableBufferPointer<SIMD2<Float>>.allocate(capacity: faceCount * 3)
         cornerUV.initialize(repeating: .zero)
         defer { cornerUV.deallocate() }
         DispatchQueue.concurrentPerform(iterations: chunks.count) { c in
             for f in chunks[c].faceRange {
-                let k = Int(finalLabels[f])
+                let k = Int(labels[f])
                 guard k >= 0 else { continue }
                 for corner in 0..<3 {
                     let p = positions[Int(indices[f * 3 + corner])]
@@ -223,37 +120,40 @@ enum TextureAtlasBuilder {
             charts[i].minUV = lo
             charts[i].maxUV = hi
         }
-        progress(0.52)
+        progress(0.47)
 
-        // 4. Faces no photo sees: one small patch per (quantized) vertex color.
+        // 6 (prepared here). Faces no photo sees: one small patch per (quantized) vertex color.
         var paletteSlots: [Int: Int] = [:]
         var paletteColors: [SIMD3<Float>] = []
         var unassigned: [(slot: Int, face: Int)] = []
         let colors = vertexColors?.count == vertexCount ? vertexColors : nil
-        for f in 0..<faceCount where finalLabels[f] < 0 {
+        let levels = Float(paletteLevels)
+        for f in 0..<faceCount where labels[f] < 0 {
             var color = SIMD3<Float>(repeating: 0.5)
             if let colors {
-                color = (colors[Int(indices[f * 3])] + colors[Int(indices[f * 3 + 1])]
-                         + colors[Int(indices[f * 3 + 2])]) / 3
+                let ca = colors[Int(indices[f * 3])]
+                let cb = colors[Int(indices[f * 3 + 1])]
+                let cc = colors[Int(indices[f * 3 + 2])]
+                color = (ca + cb + cc) / 3
             }
-            let r = min(max(Int((color.x * 15).rounded()), 0), 15)
-            let g = min(max(Int((color.y * 15).rounded()), 0), 15)
-            let b = min(max(Int((color.z * 15).rounded()), 0), 15)
-            let key = r << 8 | g << 4 | b
+            let r = min(max(Int((color.x * levels).rounded()), 0), paletteLevels)
+            let g = min(max(Int((color.y * levels).rounded()), 0), paletteLevels)
+            let b = min(max(Int((color.z * levels).rounded()), 0), paletteLevels)
+            let key = r << 16 | g << 8 | b
             let slot: Int
             if let existing = paletteSlots[key] {
                 slot = existing
             } else {
                 slot = paletteColors.count
                 paletteSlots[key] = slot
-                paletteColors.append(SIMD3<Float>(Float(r), Float(g), Float(b)) / 15)
+                paletteColors.append(SIMD3<Float>(Float(r), Float(g), Float(b)) / levels)
             }
             unassigned.append((slot: slot, face: f))
         }
         guard !charts.isEmpty else { return nil }
         unassigned.sort { $0.slot < $1.slot }
 
-        // 5. Pack.
+        // 4. Pack.
         var items = charts.map {
             PackItem(width: $0.maxUV.x - $0.minUV.x, height: $0.maxUV.y - $0.minUV.y, fixed: false)
         }
@@ -285,9 +185,9 @@ enum TextureAtlasBuilder {
             }
         }
         guard let origins = pack(items, order: order, size: atlasSize, scale: scale) else { return nil }
-        progress(0.55)
+        progress(0.5)
 
-        // 6. Copy the chart boxes from their photos.
+        // Copy the chart boxes from their photos.
         let atlas = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: atlasSize * atlasSize * 4)
         atlas.initialize(repeating: 128)
         defer { atlas.deallocate() }
@@ -303,7 +203,7 @@ enum TextureAtlasBuilder {
         let finalItems = items
         let chartScale = scale
         let size = atlasSize
-        let copying = ProgressCounter(total: usedKeyframes.count, from: 0.55, to: 0.9, report: progress)
+        let copying = ProgressCounter(total: usedKeyframes.count, from: 0.5, to: 0.8, report: progress)
         DispatchQueue.concurrentPerform(iterations: usedKeyframes.count) { i in
             defer { copying.advance() }
             let k = usedKeyframes[i]
@@ -340,17 +240,28 @@ enum TextureAtlasBuilder {
             }
         }
 
-        // 7. Output mesh: vertices re-indexed per chart (duplicated only where charts meet).
+        // Output mesh: vertices re-indexed per chart (duplicated only where charts meet).
         var outPositions: [SIMD3<Float>] = []
         var outNormals: [SIMD3<Float>] = []
         var outUVs: [SIMD2<Float>] = []
         var outIndices: [UInt32] = []
         var outClasses: [SurfaceType] = []
-        outPositions.reserveCapacity(vertexCount + vertexCount / 2)
-        outNormals.reserveCapacity(vertexCount + vertexCount / 2)
-        outUVs.reserveCapacity(vertexCount + vertexCount / 2)
+        // For seam leveling: chart (−1 = palette) and position id of every output vertex,
+        // atlas rect and output triangles of every chart.
+        var outChart: [Int32] = []
+        var outWelded: [Int32] = []
+        var chartRects: [SeamLeveler.Rect] = []
+        var chartTriangles: [Range<Int>] = []
+        let reserve = vertexCount + vertexCount / 2
+        outPositions.reserveCapacity(reserve)
+        outNormals.reserveCapacity(reserve)
+        outUVs.reserveCapacity(reserve)
+        outChart.reserveCapacity(reserve)
+        outWelded.reserveCapacity(reserve)
         outIndices.reserveCapacity(indices.count)
         outClasses.reserveCapacity(faceCount)
+        chartRects.reserveCapacity(charts.count)
+        chartTriangles.reserveCapacity(charts.count)
         var stamp = [Int32](repeating: -1, count: vertexCount)
         var remap = [UInt32](repeating: 0, count: vertexCount)
         let inverseSize = 1 / Float(atlasSize)
@@ -359,6 +270,7 @@ enum TextureAtlasBuilder {
         for (i, chart) in charts.enumerated() {
             let ox = Float(origins[i].x) + g
             let oy = Float(origins[i].y) + g
+            let firstTriangle = outIndices.count / 3
             for t in chart.faceStart..<chart.faceEnd {
                 let f = Int(chartFaces[t])
                 for corner in 0..<3 {
@@ -371,11 +283,17 @@ enum TextureAtlasBuilder {
                         outNormals.append(normals[v])
                         outUVs.append(SIMD2<Float>((ox + (q.x - chart.minUV.x) * scale) * inverseSize,
                                                    (oy + (q.y - chart.minUV.y) * scale) * inverseSize))
+                        outChart.append(Int32(i))
+                        outWelded.append(adjacency.ids[v])
                     }
                     outIndices.append(remap[v])
                 }
                 outClasses.append(mesh.faceClasses[f])
             }
+            chartTriangles.append(firstTriangle..<(outIndices.count / 3))
+            let rect = rectSize(items[i], scale: scale)
+            chartRects.append(SeamLeveler.Rect(x: Int(origins[i].x), y: Int(origins[i].y),
+                                               width: rect.width, height: rect.height))
         }
         if !unassigned.isEmpty {
             let origin = origins[charts.count]
@@ -393,13 +311,22 @@ enum TextureAtlasBuilder {
                         outPositions.append(positions[v])
                         outNormals.append(normals[v])
                         outUVs.append(center)
+                        outChart.append(-1)
+                        outWelded.append(adjacency.ids[v])
                     }
                     outIndices.append(remap[v])
                 }
                 outClasses.append(mesh.faceClasses[entry.face])
             }
         }
-        progress(0.93)
+        progress(0.82)
+
+        // 5. Even out the seams between charts.
+        SeamLeveler.level(atlas: atlas, atlasSize: atlasSize, uvs: outUVs, indices: outIndices,
+                          vertexPatch: outChart, vertexWelded: outWelded, weldedCount: adjacency.count,
+                          rects: chartRects, triangles: chartTriangles) { value in
+            progress(0.82 + value * 0.13)
+        }
 
         guard let jpeg = encodeJPEG(atlas, size: atlasSize) else { return nil }
         progress(1)
@@ -413,86 +340,6 @@ enum TextureAtlasBuilder {
             atlasHeight: atlasSize,
             atlasJPEG: jpeg
         )
-    }
-
-    // MARK: - Face scoring
-
-    /// Fills the candidate lists of the chunk's faces.
-    private static func scoreFaces(in chunk: MeshChunk, candidates: [Int], views: KeyframeSet,
-                                   positions: [SIMD3<Float>], normals: [SIMD3<Float>], indices: [UInt32],
-                                   sharpness: [Float],
-                                   candView: UnsafeMutableBufferPointer<Int32>,
-                                   candScore: UnsafeMutableBufferPointer<Float>) {
-        let first = chunk.vertexRange.lowerBound
-        let n = chunk.vertexRange.count
-        let l = candidates.count
-        let m = candidatesPerFace
-
-        // Where every chunk vertex lands in every candidate photo; x < 0 = not visible there.
-        var table = [SIMD2<Float>](repeating: SIMD2<Float>(-1, -1), count: n * l)
-        for i in 0..<n {
-            let p = positions[first + i]
-            for j in 0..<l {
-                if let q = views.visiblePixel(p, view: candidates[j], margin: cornerMargin) {
-                    table[i * l + j] = SIMD2<Float>(q.x, q.y)
-                }
-            }
-        }
-
-        for f in chunk.faceRange {
-            let ia = Int(indices[f * 3]) - first
-            let ib = Int(indices[f * 3 + 1]) - first
-            let ic = Int(indices[f * 3 + 2]) - first
-            guard ia >= 0, ia < n, ib >= 0, ib < n, ic >= 0, ic < n else { continue }
-            let pa = positions[first + ia]
-            let pb = positions[first + ib]
-            let pc = positions[first + ic]
-            var normal = simd_cross(pb - pa, pc - pa)
-            let length = simd_length(normal)
-            guard length > 1e-10 else { continue }
-            normal /= length
-            if simd_dot(normal, normals[first + ia] + normals[first + ib] + normals[first + ic]) < 0 {
-                normal = -normal
-            }
-            let centroid = (pa + pb + pc) / 3
-            let base = f * m
-            for j in 0..<l {
-                let qa = table[ia * l + j]
-                if qa.x < 0 { continue }
-                let qb = table[ib * l + j]
-                if qb.x < 0 { continue }
-                let qc = table[ic * l + j]
-                if qc.x < 0 { continue }
-                let k = candidates[j]
-                let toCamera = views.cameras[k].position - centroid
-                let distance = simd_length(toCamera)
-                if distance < 0.05 { continue }
-                let facing = simd_dot(normal, toCamera) / distance
-                if facing < minFacing { continue }
-                let e1 = qb - qa
-                let e2 = qc - qa
-                let area = abs(e1.x * e2.y - e1.y * e2.x) * 0.5
-                let score = facing * max(area, 0.01) * sharpness[k]
-                insert(Int32(k), score: score, at: base, candView: candView, candScore: candScore)
-            }
-        }
-    }
-
-    /// Inserts a candidate into a face's list, which is sorted by score (best first) and padded with -1.
-    @inline(__always)
-    private static func insert(_ k: Int32, score: Float, at base: Int,
-                               candView: UnsafeMutableBufferPointer<Int32>,
-                               candScore: UnsafeMutableBufferPointer<Float>) {
-        let last = base + candidatesPerFace - 1
-        if candView[last] >= 0, score <= candScore[last] { return }
-        var pos = last
-        while pos > base, candView[pos - 1] < 0 || candScore[pos - 1] < score {
-            candView[pos] = candView[pos - 1]
-            candScore[pos] = candScore[pos - 1]
-            pos -= 1
-        }
-        candView[pos] = k
-        candScore[pos] = score
     }
 
     // MARK: - Packing

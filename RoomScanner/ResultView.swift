@@ -217,20 +217,22 @@ struct ResultView: View {
             if case .afterScan(let onContinue, let onNewScan) = mode {
                 HStack(spacing: 12) {
                     Button(action: onContinue) {
-                        Label("Continue scanning", systemImage: "camera.viewfinder")
+                        Label("Continue", systemImage: "camera.viewfinder")
+                            .lineLimit(1)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
 
                     Button(role: .destructive, action: onNewScan) {
                         Label("New scan", systemImage: "plus")
+                            .lineLimit(1)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                 }
                 .controlSize(.large)
 
-                Text("Continue scanning adds to this scan. New scan discards it unless you saved it.")
+                Text("Continue goes back to scanning and adds to this scan. New scan discards it unless you saved it.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
