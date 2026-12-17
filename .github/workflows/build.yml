@@ -3,10 +3,19 @@ name: Build unsigned IPA
 on:
   push:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner image (macos-15-intel when arm64 runners are busy; the app is arm64 either way)"
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15-intel
+          - macos-15
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 40
     steps:
       - name: Checkout
