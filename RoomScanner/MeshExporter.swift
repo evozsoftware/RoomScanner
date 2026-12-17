@@ -1,0 +1,266 @@
+import Foundation
+import ModelIO
+
+enum ExportFormat: String, CaseIterable, Identifiable, Sendable {
+    case obj
+    case ply
+    case usdz
+
+    var id: String { rawValue }
+    var fileExtension: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .obj: return "OBJ (colors + normals)"
+        case .ply: return "PLY (binary)"
+        case .usdz: return "USDZ"
+        }
+    }
+
+    /// Formats this device can produce.
+    static var available: [ExportFormat] {
+        allCases.filter { $0 != .usdz || MDLAsset.canExportFileExtension("usdz") }
+    }
+}
+
+enum MeshExportError: LocalizedError {
+    case emptyMesh
+    case cannotCreateFile(String)
+    case usdzUnsupported
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyMesh: return "The scan has no triangles to export."
+        case .cannotCreateFile(let path): return "Could not create file at \(path)."
+        case .usdzUnsupported: return "USDZ export is not supported on this device."
+        }
+    }
+}
+
+/// Writes CapturedMesh to disk. All methods are synchronous; call them off the main thread.
+enum MeshExporter {
+    typealias Progress = @Sendable (Double) -> Void
+
+    static func scansDirectory() throws -> URL {
+        let docs = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
+                                               appropriateFor: nil, create: true)
+        let dir = docs.appendingPathComponent("Scans", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func makeFileURL(for format: ExportFormat, date: Date = Date()) throws -> URL {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let name = "RoomScan-\(formatter.string(from: date)).\(format.fileExtension)"
+        return try scansDirectory().appendingPathComponent(name)
+    }
+
+    static func export(_ mesh: CapturedMesh, format: ExportFormat, progress: @escaping Progress) throws -> URL {
+        guard !mesh.isEmpty else { throw MeshExportError.emptyMesh }
+        let url = try makeFileURL(for: format)
+        progress(0)
+        switch format {
+        case .obj: try writeOBJ(mesh, to: url, progress: progress)
+        case .ply: try writePLY(mesh, to: url, progress: progress)
+        case .usdz: try writeUSDZ(mesh, to: url, progress: progress)
+        }
+        progress(1)
+        return url
+    }
+
+    // MARK: - File helpers
+
+    private static func openForWriting(_ url: URL) throws -> FileHandle {
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw MeshExportError.cannotCreateFile(url.path)
+        }
+        return try FileHandle(forWritingTo: url)
+    }
+
+    // MARK: - OBJ (streamed text)
+
+    private static func writeOBJ(_ mesh: CapturedMesh, to url: URL, progress: @escaping Progress) throws {
+        let handle = try openForWriting(url)
+        defer { try? handle.close() }
+
+        let colors = mesh.vertexColors(bySurface: true)
+        let totalLines = Double(mesh.vertexCount * 2 + mesh.triangleCount)
+        var linesDone = 0
+        let chunkLines = 20_000
+
+        var buffer = String()
+        buffer.reserveCapacity(1 << 20)
+
+        func flushIfNeeded(force: Bool = false) throws {
+            if force || linesDone % chunkLines == 0 {
+                if !buffer.isEmpty {
+                    try handle.write(contentsOf: Data(buffer.utf8))
+                    buffer.removeAll(keepingCapacity: true)
+                }
+                progress(min(Double(linesDone) / max(totalLines, 1), 0.99))
+            }
+        }
+
+        buffer += "# RoomScanner export\n"
+        buffer += "# vertices: \(mesh.vertexCount) triangles: \(mesh.triangleCount)\n"
+        buffer += "# vertex format: v x y z r g b (meters, y-up)\n"
+
+        for i in 0..<mesh.vertexCount {
+            let p = mesh.vertices[i]
+            let c = colors[i]
+            buffer += String(format: "v %.5f %.5f %.5f %.4f %.4f %.4f\n",
+                             Double(p.x), Double(p.y), Double(p.z),
+                             Double(c.x), Double(c.y), Double(c.z))
+            linesDone += 1
+            try flushIfNeeded()
+        }
+
+        for i in 0..<mesh.vertexCount {
+            let n = mesh.normals[i]
+            buffer += String(format: "vn %.4f %.4f %.4f\n", Double(n.x), Double(n.y), Double(n.z))
+            linesDone += 1
+            try flushIfNeeded()
+        }
+
+        let idx = mesh.indices
+        for f in 0..<mesh.triangleCount {
+            let a = idx[f * 3] + 1
+            let b = idx[f * 3 + 1] + 1
+            let c = idx[f * 3 + 2] + 1
+            buffer += "f \(a)//\(a) \(b)//\(b) \(c)//\(c)\n"
+            linesDone += 1
+            try flushIfNeeded()
+        }
+
+        try flushIfNeeded(force: true)
+    }
+
+    // MARK: - PLY (binary little endian)
+
+    private static func writePLY(_ mesh: CapturedMesh, to url: URL, progress: @escaping Progress) throws {
+        let handle = try openForWriting(url)
+        defer { try? handle.close() }
+
+        let header = """
+        ply
+        format binary_little_endian 1.0
+        comment RoomScanner export (meters, y-up)
+        element vertex \(mesh.vertexCount)
+        property float x
+        property float y
+        property float z
+        property float nx
+        property float ny
+        property float nz
+        property uchar red
+        property uchar green
+        property uchar blue
+        element face \(mesh.triangleCount)
+        property list uchar uint vertex_indices
+        end_header
+
+        """
+        try handle.write(contentsOf: Data(header.utf8))
+
+        let colors = mesh.vertexColors(bySurface: true)
+        let total = Double(mesh.vertexCount + mesh.triangleCount)
+        let chunk = 50_000
+        var data = Data()
+        data.reserveCapacity(chunk * 27)
+
+        func flush(done: Int) throws {
+            try handle.write(contentsOf: data)
+            data.removeAll(keepingCapacity: true)
+            progress(min(Double(done) / max(total, 1), 0.99))
+        }
+
+        for i in 0..<mesh.vertexCount {
+            let p = mesh.vertices[i]
+            let n = mesh.normals[i]
+            let c = colors[i]
+            append(p.x, to: &data); append(p.y, to: &data); append(p.z, to: &data)
+            append(n.x, to: &data); append(n.y, to: &data); append(n.z, to: &data)
+            data.append(toByte(c.x)); data.append(toByte(c.y)); data.append(toByte(c.z))
+            if (i + 1) % chunk == 0 { try flush(done: i + 1) }
+        }
+        try flush(done: mesh.vertexCount)
+
+        let idx = mesh.indices
+        for f in 0..<mesh.triangleCount {
+            data.append(UInt8(3))
+            append(idx[f * 3].littleEndian, to: &data)
+            append(idx[f * 3 + 1].littleEndian, to: &data)
+            append(idx[f * 3 + 2].littleEndian, to: &data)
+            if (f + 1) % chunk == 0 { try flush(done: mesh.vertexCount + f + 1) }
+        }
+        try flush(done: mesh.vertexCount + mesh.triangleCount)
+    }
+
+    @inline(__always)
+    private static func append<T>(_ value: T, to data: inout Data) {
+        var v = value
+        withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+    }
+
+    @inline(__always)
+    private static func toByte(_ v: Float) -> UInt8 {
+        UInt8(max(0, min(255, (v * 255).rounded())))
+    }
+
+    // MARK: - USDZ (ModelIO)
+
+    private static func writeUSDZ(_ mesh: CapturedMesh, to url: URL, progress: @escaping Progress) throws {
+        guard MDLAsset.canExportFileExtension("usdz") else { throw MeshExportError.usdzUnsupported }
+
+        let colors = mesh.vertexColors(bySurface: true)
+        var interleaved: [Float] = []
+        interleaved.reserveCapacity(mesh.vertexCount * 9)
+        for i in 0..<mesh.vertexCount {
+            let p = mesh.vertices[i]
+            let n = mesh.normals[i]
+            let c = colors[i]
+            interleaved.append(contentsOf: [p.x, p.y, p.z, n.x, n.y, n.z, c.x, c.y, c.z])
+        }
+        progress(0.3)
+
+        let allocator = MDLMeshBufferDataAllocator()
+        let vertexData = interleaved.withUnsafeBufferPointer { Data(buffer: $0) }
+        let indexData = mesh.indices.withUnsafeBufferPointer { Data(buffer: $0) }
+        let vertexBuffer = allocator.newBuffer(with: vertexData, type: .vertex)
+        let indexBuffer = allocator.newBuffer(with: indexData, type: .index)
+
+        let descriptor = MDLVertexDescriptor()
+        descriptor.attributes[0] = MDLVertexAttribute(name: MDLVertexAttributePosition,
+                                                      format: .float3, offset: 0, bufferIndex: 0)
+        descriptor.attributes[1] = MDLVertexAttribute(name: MDLVertexAttributeNormal,
+                                                      format: .float3, offset: 12, bufferIndex: 0)
+        descriptor.attributes[2] = MDLVertexAttribute(name: MDLVertexAttributeColor,
+                                                      format: .float3, offset: 24, bufferIndex: 0)
+        descriptor.layouts[0] = MDLVertexBufferLayout(stride: 36)
+
+        let material = MDLMaterial(name: "RoomMaterial", scatteringFunction: MDLScatteringFunction())
+        let submesh = MDLSubmesh(indexBuffer: indexBuffer,
+                                 indexCount: mesh.indices.count,
+                                 indexType: .uInt32,
+                                 geometryType: .triangles,
+                                 material: material)
+        let mdlMesh = MDLMesh(vertexBuffer: vertexBuffer,
+                              vertexCount: mesh.vertexCount,
+                              descriptor: descriptor,
+                              submeshes: [submesh])
+        mdlMesh.name = "Room"
+
+        let asset = MDLAsset()
+        asset.add(mdlMesh)
+        progress(0.6)
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+        try asset.export(to: url)
+    }
+}

@@ -1,0 +1,212 @@
+import ARKit
+import Combine
+import RealityKit
+import SwiftUI
+
+/// Owns the AR session for the scan screen and tracks the live mesh anchors.
+@MainActor
+final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
+    @Published private(set) var trackingMessage = "Starting…"
+    @Published private(set) var isPaused = false
+    @Published private(set) var chunkCount = 0
+    @Published private(set) var triangleCount = 0
+    @Published private(set) var errorMessage: String?
+
+    @Published var showWireframe = true {
+        didSet { applyViewOptions() }
+    }
+
+    @Published var occlusionEnabled = true {
+        didSet { applyViewOptions() }
+    }
+
+    /// Live mesh chunks, keyed by anchor id.
+    private(set) var meshAnchors: [UUID: ARMeshAnchor] = [:]
+
+    private weak var arView: ARView?
+    private var statsDirty = false
+    private var statsTimer: Timer?
+
+    nonisolated static var isLiDARSupported: Bool {
+        ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
+    }
+
+    override init() {
+        super.init()
+    }
+
+    // MARK: - Lifecycle
+
+    func attach(_ view: ARView) {
+        arView = view
+        view.session.delegate = self
+        applyViewOptions()
+        startStatsTimer()
+        runSession(reset: true)
+    }
+
+    func pause() {
+        guard let arView, !isPaused else { return }
+        arView.session.pause()
+        isPaused = true
+        trackingMessage = "Paused"
+    }
+
+    func resume() {
+        guard isPaused else { return }
+        runSession(reset: false)
+    }
+
+    func reset() {
+        meshAnchors.removeAll()
+        statsDirty = true
+        refreshStats()
+        runSession(reset: true)
+    }
+
+    /// Pauses the session and merges all mesh anchors off the main thread.
+    func finish() async -> CapturedMesh {
+        pause()
+        let anchors = Array(meshAnchors.values)
+        return await Task.detached(priority: .userInitiated) {
+            CapturedMesh.build(from: anchors)
+        }.value
+    }
+
+    // MARK: - Session
+
+    private func makeConfiguration() -> ARWorldTrackingConfiguration {
+        let config = ARWorldTrackingConfiguration()
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+            config.sceneReconstruction = .meshWithClassification
+        } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+        }
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            config.frameSemantics.insert(.sceneDepth)
+        }
+        config.environmentTexturing = .none
+        return config
+    }
+
+    private func runSession(reset: Bool) {
+        guard let arView else { return }
+        let options: ARSession.RunOptions = reset
+            ? [.resetTracking, .removeExistingAnchors, .resetSceneReconstruction]
+            : []
+        arView.session.run(makeConfiguration(), options: options)
+        isPaused = false
+        errorMessage = nil
+        trackingMessage = "Initializing…"
+    }
+
+    private func applyViewOptions() {
+        guard let arView else { return }
+        if showWireframe {
+            arView.debugOptions.insert(.showSceneUnderstanding)
+        } else {
+            arView.debugOptions.remove(.showSceneUnderstanding)
+        }
+        if occlusionEnabled {
+            arView.environment.sceneUnderstanding.options.insert(.occlusion)
+        } else {
+            arView.environment.sceneUnderstanding.options.remove(.occlusion)
+        }
+    }
+
+    // MARK: - Stats (throttled to ~2 Hz)
+
+    private func startStatsTimer() {
+        statsTimer?.invalidate()
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshStats()
+            }
+        }
+    }
+
+    private func refreshStats() {
+        guard statsDirty else { return }
+        statsDirty = false
+        chunkCount = meshAnchors.count
+        triangleCount = meshAnchors.values.reduce(0) { $0 + $1.geometry.faces.count }
+    }
+
+    // MARK: - Anchor bookkeeping
+
+    private func handleAdded(_ anchors: [ARAnchor]) {
+        for case let mesh as ARMeshAnchor in anchors {
+            meshAnchors[mesh.identifier] = mesh
+            statsDirty = true
+        }
+    }
+
+    private func handleRemoved(_ anchors: [ARAnchor]) {
+        for case let mesh as ARMeshAnchor in anchors {
+            meshAnchors.removeValue(forKey: mesh.identifier)
+            statsDirty = true
+        }
+    }
+
+    private func handleTracking(_ state: ARCamera.TrackingState) {
+        guard !isPaused else { return }
+        trackingMessage = Self.message(for: state)
+    }
+
+    static func message(for state: ARCamera.TrackingState) -> String {
+        switch state {
+        case .notAvailable:
+            return "Tracking unavailable"
+        case .normal:
+            return "Scanning — move slowly around the room"
+        case .limited(let reason):
+            switch reason {
+            case .initializing:
+                return "Initializing — move the phone slowly"
+            case .excessiveMotion:
+                return "Moving too fast — slow down"
+            case .insufficientFeatures:
+                return "Low detail — aim at textured surfaces or add light"
+            case .relocalizing:
+                return "Relocalizing…"
+            @unknown default:
+                return "Limited tracking"
+            }
+        }
+    }
+
+    // MARK: - ARSessionDelegate (callbacks arrive on the main queue)
+
+    nonisolated func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        MainActor.assumeIsolated { self.handleAdded(anchors) }
+    }
+
+    nonisolated func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        MainActor.assumeIsolated { self.handleAdded(anchors) }
+    }
+
+    nonisolated func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
+        MainActor.assumeIsolated { self.handleRemoved(anchors) }
+    }
+
+    nonisolated func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
+        let state = camera.trackingState
+        MainActor.assumeIsolated { self.handleTracking(state) }
+    }
+
+    nonisolated func session(_ session: ARSession, didFailWithError error: Error) {
+        let message = error.localizedDescription
+        MainActor.assumeIsolated {
+            self.errorMessage = message
+            self.trackingMessage = "Session failed"
+        }
+    }
+
+    nonisolated func sessionWasInterrupted(_ session: ARSession) {
+        MainActor.assumeIsolated { self.trackingMessage = "Interrupted" }
+    }
+
+    nonisolated func sessionInterruptionEnded(_ session: ARSession) {
+        MainActor.assumeIsolated { self.trackingMessage = "Resuming…" }
+    }
+}

@@ -1,0 +1,30 @@
+import Foundation
+
+/// Runs exports off the main thread and publishes progress / results to the UI.
+@MainActor
+final class ExportModel: ObservableObject {
+    @Published private(set) var isExporting = false
+    @Published private(set) var progress: Double = 0
+    @Published private(set) var lastExport: URL?
+    @Published var errorMessage: String?
+
+    func export(_ mesh: CapturedMesh, format: ExportFormat) {
+        guard !isExporting else { return }
+        isExporting = true
+        progress = 0
+
+        Task {
+            do {
+                let url = try await Task.detached(priority: .userInitiated) { [weak self] in
+                    try MeshExporter.export(mesh, format: format) { value in
+                        Task { @MainActor in self?.progress = value }
+                    }
+                }.value
+                lastExport = url
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isExporting = false
+        }
+    }
+}
