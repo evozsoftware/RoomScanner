@@ -58,8 +58,10 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .floorPlan:
             return [
                 "Stand near a corner of the room and tap Start.",
-                "Follow the on-screen hints: pan slowly across every wall, door, and window.",
-                "Tap Done when the outline is complete, then open the floor plan.",
+                "Walk around and pan slowly across every wall, door, and window. RoomPlan covers each wall it "
+                    + "finds with white lines and a white see-through layer; that is normal.",
+                "Tap Done when the small model at the bottom shows every wall, wait for the 3D room, then open "
+                    + "the floor plan.",
             ]
         case .object:
             return [

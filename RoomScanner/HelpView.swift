@@ -129,6 +129,11 @@ struct HelpView: View {
                     HelpRow("square.split.bottomrightquarter", "What you get",
                             "Apple RoomPlan detects walls, doors, windows, and furniture. The app draws a floor plan "
                             + "with wall lengths and lists all sizes and the floor area.")
+                    HelpRow("figure.walk", "While scanning",
+                            "RoomPlan outlines each wall, door, and window it finds with white lines and lays a white "
+                            + "see-through layer over the walls, so the camera picture looks faded there; that is "
+                            + "normal, not a frozen screen. The small model at the bottom is the room so far. Walk "
+                            + "around until every wall is in it, tap Done, wait for the 3D room, then tap Floor plan.")
                     HelpRow("square.and.arrow.up", "Exports",
                             "A simple 3D model (USDZ), the floor plan as an image (PNG), and all measurements as "
                             + "data (JSON).")

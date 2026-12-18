@@ -75,8 +75,9 @@ struct FloorPlanFlowView: View {
     private var hintText: String {
         switch session.state {
         case .capturing:
-            return "Pan slowly across every wall, door, and window. RoomPlan draws the outline as it finds them. "
-                + "Tap Done when the room is complete."
+            return "Walk slowly around the room and pan across every wall, door, and window. White lines and a "
+                + "white see-through layer mark what RoomPlan has found; the small model at the bottom grows as "
+                + "you go. Tap Done when every wall is in it."
         case .processing:
             return "Building the room model…"
         case .finished:
