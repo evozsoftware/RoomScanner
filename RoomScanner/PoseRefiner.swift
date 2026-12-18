@@ -11,8 +11,9 @@ import simd
 ///
 /// When tracking drifted far (more than the 15 cm a frame may move on its own), a frame can't be
 /// matched from its raw pose. It is tried again starting from the correction of the frames nearest in
-/// time. Frames that still can't be placed are left out when the scan needed large corrections: at
-/// their raw pose they would double the walls and smear the texture.
+/// time, in rounds, so a long stretch of drifted frames is lined up from its ends inward. Frames that
+/// still can't be placed are left out when the scan needed large corrections: at their raw pose they
+/// would double the walls and smear the texture.
 enum PoseRefiner {
     /// ARKit's mesh vertices with their normals, for nearest-point lookups.
     struct Target: Sendable {
@@ -67,8 +68,10 @@ enum PoseRefiner {
     /// Started from a neighbor's correction, the whole correction may be this large.
     static let maxTotalShift: Float = 0.4
     static let maxTotalAngle: Float = 10 * .pi / 180
-    /// Unmatched frames are retried from the matched frames this close in time (seconds).
+    /// Unmatched frames are retried from the matched frames this close in time (seconds) …
     static let maxPredictionGap: Double = 10
+    /// … in up to this many rounds, each starting from the frames the rounds before matched.
+    static let maxRetryRounds = 4
     /// A frame that still has no match takes its neighbors' correction if one is this close (seconds).
     static let maxFallbackGap: Double = 2
     /// When the typical correction is larger than this (meters), raw poses can't be trusted: frames that
@@ -135,31 +138,44 @@ enum PoseRefiner {
         }
 
         // 2. Frames without a match: start again from the correction of the matched frames nearest in
-        // time, so a frame that drifted further than one ICP may move can still be lined up.
-        var matchedEntries: [(time: Double, correction: simd_float4x4)] = []
-        for i in 0..<total {
-            if let estimate = estimates[i] {
-                matchedEntries.append((times[i], estimate.correction))
-            }
-        }
-        let neighbors = Neighbors(matchedEntries)
-        let predictions: [Prediction?] = (0..<total).map { i in
-            estimates[i] == nil ? neighbors.predict(at: times[i]) : nil
-        }
-        let retry = (0..<total).filter { predictions[$0] != nil }
+        // time, so a frame that drifted further than one ICP may move can still be lined up. Each round
+        // starts from all frames matched so far, so a long stretch without matches is lined up from its
+        // ends inward; a frame is tried again only once a matched frame came much closer in time.
         let retried = UnsafeMutableBufferPointer<Bool>.allocate(capacity: total)
         retried.initialize(repeating: false)
         defer { retried.deallocate() }
-        let retryCounter = ProgressCounter(total: max(retry.count, 1), from: 0.8, to: 1, report: progress)
-        DispatchQueue.concurrentPerform(iterations: retry.count) { k in
-            defer { retryCounter.advance() }
-            let i = retry[k]
-            guard let start = predictions[i]?.correction, let loaded = depthMap(i),
-                  let result = PoseRefiner.estimate(loaded.map, target: target, step: loaded.step, from: start)
-            else { return }
-            estimates[i] = result
-            shifts[i] = PoseRefiner.shift(of: result.correction, at: loaded.map)
-            retried[i] = true
+        var triedGap = [Double](repeating: .infinity, count: total)
+        for pass in 0..<maxRetryRounds {
+            var matchedEntries: [(time: Double, correction: simd_float4x4)] = []
+            for i in 0..<total {
+                if let estimate = estimates[i] {
+                    matchedEntries.append((times[i], estimate.correction))
+                }
+            }
+            let neighbors = Neighbors(matchedEntries)
+            var batch: [(frame: Int, start: simd_float4x4)] = []
+            for i in 0..<total where estimates[i] == nil {
+                guard let prediction = neighbors.predict(at: times[i]), prediction.gap < triedGap[i] * 0.5
+                else { continue }
+                triedGap[i] = prediction.gap
+                batch.append((i, prediction.correction))
+            }
+            if batch.isEmpty { break }
+            let from = 0.8 + 0.2 * (1 - pow(0.5, Double(pass)))
+            let to = 0.8 + 0.2 * (1 - pow(0.5, Double(pass + 1)))
+            let retryCounter = ProgressCounter(total: batch.count, from: from, to: to, report: progress)
+            let jobs = batch
+            DispatchQueue.concurrentPerform(iterations: jobs.count) { k in
+                defer { retryCounter.advance() }
+                let i = jobs[k].frame
+                guard let loaded = depthMap(i),
+                      let result = PoseRefiner.estimate(loaded.map, target: target, step: loaded.step,
+                                                        from: jobs[k].start)
+                else { return }
+                estimates[i] = result
+                shifts[i] = PoseRefiner.shift(of: result.correction, at: loaded.map)
+                retried[i] = true
+            }
         }
 
         // 3. Smooth over time.
