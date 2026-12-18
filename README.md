@@ -90,6 +90,7 @@ python tools/scandebug.py render debug/RoomScan-<date>-debug.zip            # do
 python tools/scandebug.py render debug/... --mode patches,arkit --views iso  # which photo textured what; ARKit's own mesh
 python tools/scandebug.py photo  debug/RoomScan-<date>-debug.zip 12 40      # one photo against the model seen from its camera
 python tools/scandebug.py path   debug/RoomScan-<date>-debug.zip            # where you walked and where every photo was taken
+python tools/scandebug.py missing debug/RoomScan-<date>-debug.zip           # what ARKit or the depth saw but the model lacks; holes
 ```
 
 Images go to `debug/out/<package>/`. Render modes: `texture`, `plain` (shaded geometry, shows holes and steps without the photo's help), `photo` (vertex colors), `surface` (ARKit's surface types), `patches` (one color per photo), `arkit` (ARKit's mesh before our processing). Magenta means nothing there. `python tools/scandebug.py selftest` checks the tool on a synthetic room.
@@ -120,16 +121,17 @@ Source layout (`RoomScanner/`):
 | `ScanProcessor.swift` | Finish and reprocess pipeline: align, mesh (ARKit or fused), colors, texture, summary |
 | `PoseRefiner.swift` | Point-to-plane ICP of photos and depth frames against ARKit's mesh, time smoothing |
 | `PointGrid.swift` | Uniform grid for nearest-point queries |
-| `TSDFVolume.swift` | Sparse-block TSDF volume around ARKit's mesh, depth integration |
+| `TSDFVolume.swift` | Sparse-block TSDF volume (blocks around ARKit's mesh and what depth frames saw), depth integration |
 | `SurfaceNets.swift` | Surface extraction from the TSDF (Surface Nets) |
-| `FusedMeshBuilder.swift` | High/Fine mesh: fusion, cleanup, winding, simplification, surface types |
+| `FusedMeshBuilder.swift` | High/Fine mesh: depth support, fusion, cleanup, hole filling, winding, simplification, surface types |
+| `HoleFiller.swift` | Closes holes in the fused surface (open-edge loops, min-weight triangulation; flat ones up to 4 m around) |
 | `MeshChunker.swift` | Splits a mesh into spatial chunks for the photo pipeline |
 | `ReprocessView.swift` | Reprocess sheet and model, processing summary view |
 | `ObjectCaptureFlowView.swift` | Object mode: Object Capture session, on-device photogrammetry, result |
 | `KeyframeSet.swift` | Keyframe cameras, frustum culling, projection and depth (occlusion) tests |
 | `PhotoColorizer.swift` | Per-vertex photo colors from the best keyframes, exposure gains |
 | `ExposureGains.swift` | Solves per-photo RGB gains that even out exposure and white balance |
-| `PhotoConsistency.swift` | Finds photos whose color of a spot disagrees with the others (medoid + spread cutoff) |
+| `PhotoConsistency.swift` | Finds photos whose color of a spot disagrees with the others (medoid + spread cutoff, edge tolerance) |
 | `TextureAtlasBuilder.swift` | Texture pipeline: charts, atlas packing, pixel copy, output mesh |
 | `TextureViewSelection.swift` | Per-triangle photo choice: scoring, neighbor smoothing, merging tiny patches |
 | `SeamLeveler.swift` | Evens out color steps along texture seams (patch offsets + smooth per-vertex corrections) |

@@ -8,6 +8,9 @@ Needs Python 3.9+ and Pillow. Commands:
   photo    PACKAGE ID [ID ...]  one keyframe: its photo, the model seen from its camera, both blended,
                                 its depth map, and where the texture uses it
   path     PACKAGE              plan with the camera path and where every photo was taken
+  missing  PACKAGE [options]    surface that ARKit's mesh or the keyframe depth maps saw but the model
+                                lacks (thin legs, missed furniture), the model's holes (open-edge loops),
+                                and images that mark them (cyan ARKit, red depth, yellow holes)
   selftest                      builds a synthetic package and runs every command on it
 
 PACKAGE is the debug zip or its unzipped folder. Images go to debug/out/<package name>/.
@@ -875,6 +878,14 @@ def cmd_info(pkg, args):
                   f"{fu['blocks']:,} blocks, {fu['depthFrames']} frames, prior sign {num(fu['priorNormalSign']):+.0f}; "
                   f"triangles {fu['extractedTriangles']:,} extracted -> {fu['afterCleanupTriangles']:,} after cleanup "
                   f"-> {fu['finalTriangles']:,} final")
+            if "depthBlocks" in fu:
+                print(f"            {fu['depthBlocks']:,} of the blocks only for surface the depth frames saw "
+                      f"(outside ARKit's mesh; {fu.get('supportCells', 0):,} cells of 4 cm seen by >= 3 frames)")
+            else:
+                warnings.append("Fusion allocated voxels only around ARKit's mesh (build before e48ae16): thin "
+                                "things ARKit missed, like chair legs, can't appear. Reprocess with a newer build.")
+            if "filledHoles" in fu:
+                print(f"            {fu['filledHoles']:,} small holes closed ({num(fu.get('filledArea'), 0.0):.2f} m2)")
             if num(fu["priorNormalSign"], 1) < 0:
                 warnings.append("ARKit's normals pointed away from the cameras (prior was flipped).")
         gains = p.get("gains", [])
@@ -895,27 +906,55 @@ def cmd_info(pkg, args):
                    for k in keyframes]
         sizes = sorted({f"{k['width']}x{k['height']}" for k in keyframes})
         span = keyframes[-1]["timestamp"] - keyframes[0]["timestamp"]
-        print(f"Photos    {len(keyframes)} ({', '.join(sizes)}) over {span:.0f} s; motion blur px median "
+        # 12 MP mode stores stills as HEIC; video frames (and the fallback) as JPEG.
+        stills = [k for k in keyframes if k["image"].lower().endswith(".heic")]
+        kind = (f"{len(stills)} stills" if len(stills) == len(keyframes)
+                else f"{len(keyframes)} photos ({len(stills)} stills, {len(keyframes) - len(stills)} video frames)"
+                if stills else f"{len(keyframes)} video frames")
+        print(f"Photos    {kind} ({', '.join(sizes)}) over {span:.0f} s; motion blur px median "
               f"{percentile(blur, 50):.1f}, max {max(blur):.1f}")
+        small = [k for k in stills if max(k["width"], k["height"]) < 3000]
+        if small:
+            warnings.append(f"{len(small)} stills are only {small[0]['width']}x{small[0]['height']} instead of "
+                            "4032x3024: the camera ran in its default mode, where ARKit bins high-res stills to "
+                            "3 MP (fixed in e48ae16). Reprocessing can't change this; scan again.")
+        up20 = sum(1 for v in pitches if v > 20)
         print(f"  camera pitch deg (up +): min {min(pitches):.0f}, median {percentile(pitches, 50):.0f}, "
-              f"max {max(pitches):.0f}; up > 25: {sum(1 for v in pitches if v > 25)}, "
+              f"max {max(pitches):.0f}; up > 20: {up20}, up > 25: {sum(1 for v in pitches if v > 25)}, "
               f"down < -25: {sum(1 for v in pitches if v < -25)}")
         if max(pitches) < 25:
             warnings.append("No photo looked up more than 25 degrees: the tops of the walls and the ceiling are "
                             "barely photographed.")
+        elif len(keyframes) >= 20 and up20 * 10 < len(keyframes):
+            warnings.append(f"Only {up20} of {len(keyframes)} photos look up more than 20 degrees: high walls, "
+                            "upper corners and the ceiling end up missing or blurry. Point the phone up at them.")
         worst = sorted(keyframes, key=lambda k: -num(k.get("motionBlur"), 0.0))[:5]
         print("  most blurred: " + ", ".join(f"#{k['id']} {num(k['motionBlur']):.1f}px" for k in worst))
     frames = pkg.depth_frames()
     if frames:
         times = [f["t"] for f in frames]
-        gaps = [b - a for a, b in zip(times, times[1:]) if b - a > 0.6]
         positions = [(f["transform"][12], f["transform"][13], f["transform"][14]) for f in frames]
         walked = sum(length(sub(b, a)) for a, b in zip(positions, positions[1:]))
         pitches = [math.degrees(math.asin(max(-1.0, min(1.0, -f["transform"][9])))) for f in frames]
         heights = [p[1] for p in positions]
+        # A depth frame is only saved once the phone moved 2 cm or turned 2 degrees, so a gap while the
+        # phone was still loses nothing; a gap across a real move (lost tracking, a pause) does.
+        still, lost = [], []
+        for i in range(1, len(frames)):
+            gap = times[i] - times[i - 1]
+            if gap <= 0.6:
+                continue
+            a, b = frames[i - 1]["transform"], frames[i]["transform"]
+            moved = length(sub(positions[i], positions[i - 1]))
+            turned = math.degrees(math.acos(max(-1.0, min(1.0, a[8] * b[8] + a[9] * b[9] + a[10] * b[10]))))
+            (lost if moved > 0.1 or turned > 10 else still).append(gap)
         print(f"Depth     {len(frames)} frames over {times[-1] - times[0]:.0f} s, path {walked:.1f} m, camera height "
-              f"{min(heights):.2f}-{max(heights):.2f} m; pitch min {min(pitches):.0f}, max {max(pitches):.0f} deg; "
-              f"{len(gaps)} gaps > 0.6 s ({sum(gaps):.0f} s, pauses or lost tracking)")
+              f"{min(heights):.2f}-{max(heights):.2f} m; pitch min {min(pitches):.0f}, max {max(pitches):.0f} deg")
+        print(f"  gaps > 0.6 s: {len(still)} while the phone hardly moved ({sum(still):.0f} s, nothing lost), "
+              f"{len(lost)} across a move of > 10 cm or 10 deg ({sum(lost):.0f} s, pauses or lost tracking)")
+        if lost:
+            warnings.append(f"{len(lost)} depth-frame gaps span a real move ({sum(lost):.0f} s): depth is missing "
+                            "there (pauses, lost tracking, or the phone moved too fast).")
     _, textured = pkg.models()
     if textured is not None and textured.face_keyframes is not None:
         counts = {}
@@ -933,6 +972,482 @@ def cmd_info(pkg, args):
     print("Warnings" if warnings else "Warnings  none")
     for w in warnings:
         print(f"  ! {w}")
+
+
+# --------------------------------------------------------------------------------------------------
+# Missing surface: what ARKit's mesh and the keyframe depth maps saw that the model lacks, and its holes
+
+CELL = 0.02          # edge of the occupancy cells surfaces are compared in (m)
+EMPTY = 1.0e9        # depth-buffer value where no face was drawn
+ON_MODEL, FRONT, BEHIND, NO_MODEL = 0, 1, 2, 3
+WHERE = {FRONT: "in front of the model", BEHIND: "behind the model (seen through it)",
+         NO_MODEL: "where the model has no surface"}
+_OFF = 1 << 20
+_MASK = (1 << 21) - 1
+_AROUND = [(dx << 42) + (dy << 21) + dz for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)]
+
+
+def cell_key(x, y, z):
+    """One integer per CELL-sized cube (21 bits per axis); neighbors differ by the _AROUND offsets."""
+    inv = 1.0 / CELL
+    return ((math.floor(x * inv) + _OFF) << 42) | ((math.floor(y * inv) + _OFF) << 21) | (math.floor(z * inv) + _OFF)
+
+
+def cell_center(key):
+    return (((key >> 42) - _OFF + 0.5) * CELL, (((key >> 21) & _MASK) - _OFF + 0.5) * CELL,
+            ((key & _MASK) - _OFF + 0.5) * CELL)
+
+
+def mat_mul(a, b):
+    """Product of two column-major 4x4 matrices (16-lists)."""
+    return [sum(a[k * 4 + r] * b[c * 4 + k] for k in range(4)) for c in range(4) for r in range(4)]
+
+
+def rigid_inverse(m):
+    """Inverse of a column-major rigid transform."""
+    out = [0.0] * 16
+    for c in range(3):
+        for r in range(3):
+            out[c * 4 + r] = m[r * 4 + c]
+    for r in range(3):
+        out[12 + r] = -(m[r * 4] * m[12] + m[r * 4 + 1] * m[13] + m[r * 4 + 2] * m[14])
+    out[15] = 1.0
+    return out
+
+
+def corrected_depth_transform(k):
+    """The keyframe's depth camera moved by its photo's alignment: (aligned · original⁻¹) · depthTransform."""
+    if not k.get("aligned"):
+        return list(k["depthTransform"])
+    return mat_mul(mat_mul(k["aligned"], rigid_inverse(k["transform"])), k["depthTransform"])
+
+
+def depth_camera(k, transform):
+    fx, fy, cx, cy = k["depthIntrinsics"]
+    t = transform
+    return Camera((t[12], t[13], t[14]), (t[0], t[1], t[2]), (t[4], t[5], t[6]), (-t[8], -t[9], -t[10]),
+                  k["depthWidth"], k["depthHeight"], fx, fy, cx, cy)
+
+
+def depth_buffer(mesh, cam, keep=None):
+    """Per pixel, the view-axis distance of the nearest face (Pillow "F" image, EMPTY where none)."""
+    sx, sy, sz = project_all(mesh, cam)
+    img = Image.new("F", (cam.width, cam.height), EMPTY)
+    draw = ImageDraw.Draw(img)
+    idx = mesh.indices
+    for _, f in visible_faces(mesh, cam, sx, sy, sz, cull=False, keep=keep):
+        a, b, c = idx[3 * f], idx[3 * f + 1], idx[3 * f + 2]
+        z = (sz[a] + sz[b] + sz[c]) / 3
+        draw.polygon(((sx[a], sy[a]), (sx[b], sy[b]), (sx[c], sy[c])), fill=z, outline=z)
+    return img
+
+
+def triangle_cells(pos, idx, f):
+    """The keys of the cells triangle f passes through (sampled every 0.6 cell); empty for NaN, infinite
+    or broken (longer than 2 m) triangles."""
+    inv = 1.0 / CELL
+    floor = math.floor
+    a, b, c = 3 * idx[3 * f], 3 * idx[3 * f + 1], 3 * idx[3 * f + 2]
+    ax, ay, az = pos[a], pos[a + 1], pos[a + 2]
+    bx, by, bz = pos[b] - ax, pos[b + 1] - ay, pos[b + 2] - az
+    cx, cy, cz = pos[c] - ax, pos[c + 1] - ay, pos[c + 2] - az
+    longest = max(bx * bx + by * by + bz * bz, cx * cx + cy * cy + cz * cz,
+                  (cx - bx) ** 2 + (cy - by) ** 2 + (cz - bz) ** 2)
+    if not longest < 4.0 or not abs(ax) + abs(ay) + abs(az) < 1e4:
+        return set()
+    n = int(math.sqrt(longest) / (0.6 * CELL)) + 1
+    keys = set()
+    for i in range(n + 1):
+        u = i / n
+        for j in range(n + 1 - i):
+            v = j / n
+            keys.add(((floor((ax + bx * u + cx * v) * inv) + _OFF) << 42)
+                     | ((floor((ay + by * u + cy * v) * inv) + _OFF) << 21)
+                     | (floor((az + bz * u + cz * v) * inv) + _OFF))
+    return keys
+
+
+def surface_cells(mesh):
+    """{cell key: surface class} of every cell the mesh's triangles pass through."""
+    pos, idx, classes = mesh.positions, mesh.indices, mesh.face_classes
+    count = len(classes)
+    cells = {}
+    for f in range(mesh.face_count):
+        cls = classes[f] if f < count else 0
+        for key in triangle_cells(pos, idx, f):
+            if key not in cells:
+                cells[key] = cls
+    return cells
+
+
+def dilate(keys):
+    """The cells and their 26 neighbors: everything within about one to two cells of a surface."""
+    near = set()
+    for key in keys:
+        near.update(key + d for d in _AROUND)
+    return near
+
+
+_WORKER_PACKAGES = {}
+
+
+def depth_observations(job):
+    """One keyframe's depth map against the model, for `missing` (runs in worker processes): returns
+    (keyframe id, number of samples, [(cell key, where)]) for every step-th pixel with confidence and
+    depth in range. `where` says whether the sample lies on, in front of or behind the model seen from
+    the depth camera, or where the model has nothing."""
+    path, ident, step, min_confidence, max_depth = job
+    pkg = _WORKER_PACKAGES.get(path)
+    if pkg is None:
+        pkg = Package(path)
+        _WORKER_PACKAGES.clear()
+        _WORKER_PACKAGES[path] = pkg
+    base, _ = pkg.models()
+    k = pkg.keyframe(ident)
+    depth = pkg.depth(k) if k is not None else None
+    if depth is None or base is None:
+        return ident, 0, []
+    w, h, mm, conf = depth
+    t = corrected_depth_transform(k)
+    cam = depth_camera(k, t)
+    zbuf = depth_buffer(base, cam).load()
+    fx, fy, cx, cy = k["depthIntrinsics"]
+    inv = 1.0 / CELL
+    floor = math.floor
+    samples = 0
+    out = []
+    for y in range(step // 2, h, step):
+        for x in range(step // 2, w, step):
+            i = y * w + x
+            if conf[i] < min_confidence:
+                continue
+            z = mm[i] * 0.001
+            if z <= 0.1 or z > max_depth:
+                continue
+            samples += 1
+            px = (x + 0.5 - cx) * z / fx
+            py = (cy - (y + 0.5)) * z / fy
+            wx = t[0] * px + t[4] * py - t[8] * z + t[12]
+            wy = t[1] * px + t[5] * py - t[9] * z + t[13]
+            wz = t[2] * px + t[6] * py - t[10] * z + t[14]
+            model = zbuf[x, y]
+            tolerance = 0.03 + 0.01 * z
+            if model >= EMPTY:
+                where = NO_MODEL
+            elif z < model - tolerance:
+                where = FRONT
+            elif z > model + tolerance:
+                where = BEHIND
+            else:
+                where = ON_MODEL
+            out.append((((floor(wx * inv) + _OFF) << 42) | ((floor(wy * inv) + _OFF) << 21)
+                        | (floor(wz * inv) + _OFF), where))
+    return ident, samples, out
+
+
+def clusters_of(keys):
+    """Connected groups (26-neighborhood) of cells, largest first."""
+    left = set(keys)
+    groups = []
+    while left:
+        seed = left.pop()
+        group = [seed]
+        stack = [seed]
+        while stack:
+            key = stack.pop()
+            for d in _AROUND:
+                n = key + d
+                if n in left:
+                    left.remove(n)
+                    group.append(n)
+                    stack.append(n)
+        groups.append(group)
+    groups.sort(key=len, reverse=True)
+    return groups
+
+
+def describe_cells(group, room):
+    """Size, place and shape of a group of cells, in words."""
+    centers = [cell_center(k) for k in group]
+    lo = [min(c[i] for c in centers) - CELL / 2 for i in range(3)]
+    hi = [max(c[i] for c in centers) + CELL / 2 for i in range(3)]
+    mid = tuple((lo[i] + hi[i]) / 2 for i in range(3))
+    d1 = [dot(c, room.a1) for c in centers]
+    d2 = [dot(c, room.a2) for c in centers]
+    width = max(d1) - min(d1) + CELL
+    depth = max(d2) - min(d2) + CELL
+    height = hi[1] - lo[1]
+    shape = ""
+    if height > 3 * max(width, depth) and height > 0.12:
+        shape = ", thin and upright (a leg, pole or pipe?)"
+    elif max(width, depth) > 3 * max(height, min(width, depth)) and max(width, depth) > 0.12:
+        shape = ", long and thin (an edge, rail or cable?)"
+    return (f"{len(group) * CELL * CELL:.3f} m² ({len(group)} cells), {width * 100:.0f} × {depth * 100:.0f} cm wide, "
+            f"{height * 100:.0f} cm tall, {lo[1] - room.floor:.2f}–{hi[1] - room.floor:.2f} m above the floor, "
+            f"center ({mid[0]:.2f}, {mid[1]:.2f}, {mid[2]:.2f}){shape}"), mid
+
+
+def boundary_loops(mesh, tolerance=0.0005):
+    """The model's open edges after joining vertices at the same position (chunk borders duplicate them),
+    chained into loops: [{"points", "perimeter", "area", "center", "class"}], largest area first."""
+    pos, idx, classes = mesh.positions, mesh.indices, mesh.face_classes
+    inv = 1.0 / tolerance
+    ids = {}
+    welded = array("i", [0]) * mesh.vertex_count
+    points = []
+    for v in range(mesh.vertex_count):
+        x, y, z = pos[3 * v], pos[3 * v + 1], pos[3 * v + 2]
+        key = (round(x * inv), round(y * inv), round(z * inv)) if abs(x) + abs(y) + abs(z) < 1e6 else ("bad", v)
+        w = ids.get(key)
+        if w is None:
+            w = len(points)
+            ids[key] = w
+            points.append((x, y, z))
+        welded[v] = w
+    count = {}
+    owner = {}  # directed edge (u << 32 | v) -> face
+    for f in range(mesh.face_count):
+        a, b, c = welded[idx[3 * f]], welded[idx[3 * f + 1]], welded[idx[3 * f + 2]]
+        if a == b or b == c or a == c:
+            continue
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u << 32) | v if u < v else (v << 32) | u
+            count[key] = count.get(key, 0) + 1
+            owner[(u << 32) | v] = f
+    following = {}
+    mask = (1 << 32) - 1
+    for edge, f in owner.items():
+        u, v = edge >> 32, edge & mask
+        key = edge if u < v else (v << 32) | u
+        if count[key] == 1:
+            following.setdefault(u, []).append((v, f))
+    loops = []
+    while following:
+        start = next(iter(following))
+        chain = [start]
+        faces = []
+        current = start
+        while True:
+            options = following.get(current)
+            if not options:
+                break
+            nxt, f = options.pop()
+            if not options:
+                del following[current]
+            faces.append(f)
+            if nxt == start:
+                break
+            chain.append(nxt)
+            current = nxt
+        if len(chain) < 3:
+            continue
+        ring = [points[i] for i in chain]
+        perimeter = sum(length(sub(ring[(i + 1) % len(ring)], ring[i])) for i in range(len(ring)))
+        nx = ny = nz = 0.0
+        for i in range(len(ring)):
+            p, q = ring[i], ring[(i + 1) % len(ring)]
+            nx += (p[1] - q[1]) * (p[2] + q[2])
+            ny += (p[2] - q[2]) * (p[0] + q[0])
+            nz += (p[0] - q[0]) * (p[1] + q[1])
+        votes = {}
+        for f in faces:
+            cls = classes[f] if f < len(classes) else 0
+            votes[cls] = votes.get(cls, 0) + 1
+        center = tuple(sum(p[i] for p in ring) / len(ring) for i in range(3))
+        loops.append({"points": ring, "perimeter": perimeter, "area": 0.5 * math.sqrt(nx * nx + ny * ny + nz * nz),
+                      "center": center, "class": max(votes, key=votes.get) if votes else 0})
+    loops.sort(key=lambda loop: -loop["area"])
+    return loops
+
+
+def cmd_missing(pkg, args):
+    """Where ARKit's mesh or the keyframe depth maps have surface that the model lacks, and the model's holes."""
+    os.makedirs(pkg.out, exist_ok=True)
+    started = time.time()
+    base, _ = pkg.models()
+    if base is None:
+        sys.exit("The package has no mesh.bin")
+    room = Room(base)
+    model_cells = surface_cells(base)
+    near_model = dilate(model_cells)
+    print(f"Model     {base.face_count:,} triangles in {len(model_cells):,} cells of {CELL * 100:.0f} cm "
+          f"({time.time() - started:.0f} s)")
+    result = {"arkit_missing": [], "arkit_missing_area": 0.0, "missing": [], "see_through_cells": 0, "loops": []}
+
+    # 1. ARKit's mesh: its triangles away from the model.
+    scaffold = pkg.scaffold()
+    scaffold_cells = {}
+    if scaffold is None:
+        print("ARKit     no scaffold.bin in the package")
+    else:
+        scaffold_cells = surface_cells(scaffold)
+        pos, idx, classes = scaffold.positions, scaffold.indices, scaffold.face_classes
+        by_class = {}
+        lost = set()
+        for f in range(scaffold.face_count):
+            a, b, c = idx[3 * f], idx[3 * f + 1], idx[3 * f + 2]
+            pa = (pos[3 * a], pos[3 * a + 1], pos[3 * a + 2])
+            pb = (pos[3 * b], pos[3 * b + 1], pos[3 * b + 2])
+            pc = (pos[3 * c], pos[3 * c + 1], pos[3 * c + 2])
+            center = ((pa[0] + pb[0] + pc[0]) / 3, (pa[1] + pb[1] + pc[1]) / 3, (pa[2] + pb[2] + pc[2]) / 3)
+            if not abs(center[0]) + abs(center[1]) + abs(center[2]) < 1e4:
+                continue
+            if cell_key(*center) in near_model:
+                continue
+            area = 0.5 * length(cross(sub(pb, pa), sub(pc, pa)))
+            cls = classes[f] if f < len(classes) else 0
+            by_class[cls] = by_class.get(cls, 0.0) + area
+            lost.update(k for k in triangle_cells(pos, idx, f) if k not in near_model)
+        total = sum(by_class.values())
+        result["arkit_missing_area"] = total
+        result["arkit_missing"] = [cell_center(k) for k in lost]
+        parts = ", ".join(f"{SURFACES[c] if c < len(SURFACES) else c} {a:.2f}"
+                          for c, a in sorted(by_class.items(), key=lambda kv: -kv[1]) if a >= 0.005)
+        print(f"ARKit     {total:.2f} m² of ARKit's mesh is not in the model{': ' + parts if parts else ''}")
+        for n, group in enumerate(clusters_of(lost)[:args.top], start=1):
+            if len(group) < 3:
+                break
+            text, _ = describe_cells(group, room)
+            print(f"  {n:2d}. {text}")
+
+    # 2. The keyframe depth maps: samples away from the model, by where they lie against it.
+    keyframes = pkg.keyframes()[::max(1, args.every)]
+    jobs = [(pkg.path, k["id"], args.step, args.confidence, args.max_depth) for k in keyframes]
+    seen = {}  # cell key -> [photos, front, behind, no model]
+    samples = matched = 0
+    if jobs and pkg.depth(keyframes[0]) is not None:
+        workers = max(1, min(args.jobs or os.cpu_count() or 1, len(jobs)))
+        if workers > 1 and len(jobs) > 4:
+            from multiprocessing import Pool
+            with Pool(workers) as pool:
+                outputs = pool.imap_unordered(depth_observations, jobs)
+                outputs = list(outputs)
+        else:
+            outputs = [depth_observations(job) for job in jobs]
+        for _, count, observations in outputs:
+            samples += count
+            mine = {}
+            for key, where in observations:
+                if where == ON_MODEL or key in near_model:
+                    matched += 1
+                    continue
+                mine.setdefault(key, [0, 0, 0])[where - 1] += 1
+            for key, votes in mine.items():
+                entry = seen.setdefault(key, [0, 0, 0, 0])
+                entry[0] += 1
+                entry[1 + max(range(3), key=lambda i: votes[i])] += 1
+        groups = {FRONT: [], BEHIND: [], NO_MODEL: []}
+        for key, (photos, front, behind, nothing) in seen.items():
+            if photos >= args.min_views:
+                where = max(((front, FRONT), (nothing, NO_MODEL), (behind, BEHIND)))[1]
+                groups[where].append(key)
+        print(f"Depth     {len(jobs)} depth maps, every {args.step}. pixel, confidence ≥ {args.confidence}, up to "
+              f"{args.max_depth:g} m: {samples:,} samples, {matched / max(1, samples):.1%} on the model "
+              f"({time.time() - started:.0f} s)")
+        for where in (FRONT, NO_MODEL, BEHIND):
+            print(f"  seen by ≥ {args.min_views} photos {WHERE[where]}: ≈ {len(groups[where]) * CELL * CELL:.2f} m² "
+                  f"({len(groups[where]):,} cells)")
+        result["see_through_cells"] = len(groups[BEHIND])
+        missing = groups[FRONT] + groups[NO_MODEL]
+        print("  largest pieces the model lacks (in front of it or where it has nothing):")
+        for n, group in enumerate(clusters_of(missing)[:args.top], start=1):
+            if len(group) < 3:
+                break
+            text, mid = describe_cells(group, room)
+            photos = max(seen[k][0] for k in group)
+            arkit = {}
+            for key in group:
+                for d in _AROUND:
+                    cls = scaffold_cells.get(key + d)
+                    if cls is not None:
+                        arkit[cls] = arkit.get(cls, 0) + 1
+                        break
+            share = sum(arkit.values()) / len(group)
+            had = (f"ARKit's mesh has {share:.0%} of it ({SURFACES[max(arkit, key=arkit.get)]})" if arkit
+                   else "ARKit's mesh has none of it")
+            front = sum(1 for k in group if seen[k][1] >= seen[k][3])
+            print(f"  {n:2d}. {text}; up to {photos} photos; {'mostly in front of the model' if front * 2 >= len(group) else 'mostly where the model has nothing'}; {had}")
+            result["missing"].append({"center": mid, "cells": len(group), "front": front * 2 >= len(group),
+                                      "arkit_share": share})
+        missing_points = [cell_center(k) for k in missing]
+    else:
+        missing_points = []
+        print("Depth     no keyframe depth maps in the package")
+
+    # 3. Holes: open edges of the model.
+    loops = boundary_loops(base)
+    result["loops"] = loops
+    sizes = [0, 0, 0, 0]
+    for loop in loops:
+        p = loop["perimeter"]
+        sizes[0 if p < 0.1 else (1 if p < 0.5 else (2 if p < 2.0 else 3))] += 1
+    print(f"Holes     {len(loops):,} open-edge loops after joining duplicated vertices: {sizes[0]} tiny (< 10 cm "
+          f"around), {sizes[1]} small (10–50 cm), {sizes[2]} medium (0.5–2 m), {sizes[3]} large (> 2 m; the "
+          f"longest are usually the edge of what was scanned)")
+    longest = max((loop["perimeter"] for loop in loops), default=0)
+    shown = 0
+    for loop in loops:
+        if loop["perimeter"] >= longest and len(loops) > 1:
+            continue
+        if shown >= args.top or loop["area"] < 0.0004:
+            break
+        shown += 1
+        c = loop["center"]
+        cls = SURFACES[loop["class"]] if loop["class"] < len(SURFACES) else loop["class"]
+        print(f"  {shown:2d}. {loop['area'] * 1e4:.0f} cm² ({loop['perimeter'] * 100:.0f} cm around) in {cls}, "
+              f"{c[1] - room.floor:.2f} m above the floor, center ({c[0]:.2f}, {c[1]:.2f}, {c[2]:.2f})")
+
+    # 4. Pictures: the model in gray, red = depth surface it lacks, cyan = ARKit surface it lacks,
+    #    yellow = open edges.
+    if args.views != "none":
+        width, height = parse_size(args.size)
+        views = standard_views(room, width, height)
+        wanted = expand_views(args.views, [v[0] for v in views])
+        limit = room.floor + min(2.0, 0.8 * room.height)
+        for name, cam, cull, keep_kind in views:
+            if name not in wanted:
+                continue
+            keep = plan_filter(base, room) if keep_kind == "plan" else None
+            img = render(base, cam, shade=shade_plain(base, cam), cull=cull, keep=keep)
+            img = Image.blend(img, Image.new("RGB", img.size, (255, 255, 255)), 0.25)
+            zbuf = depth_buffer(base, cam, keep=keep).load()
+            draw = ImageDraw.Draw(img)
+
+            def shown_at(p):
+                if keep_kind == "plan" and p[1] > limit:
+                    return None
+                q = cam.project(p)
+                if q is None:
+                    return None
+                x, y = int(q[0]), int(q[1])
+                if not (0 <= x < cam.width and 0 <= y < cam.height):
+                    return None
+                if q[2] > zbuf[x, y] + 0.05 + 0.02 * abs(q[2]):
+                    return None
+                return x, y
+
+            for points, color in ((result["arkit_missing"], (0, 200, 230)), (missing_points, (235, 20, 20))):
+                for p in points:
+                    at = shown_at(p)
+                    if at:
+                        draw.rectangle((at[0] - 1, at[1] - 1, at[0] + 1, at[1] + 1), fill=color)
+            for loop in loops:
+                if loop["perimeter"] < 0.1:
+                    continue
+                ring = loop["points"]
+                for i in range(len(ring)):
+                    p, q = ring[i], ring[(i + 1) % len(ring)]
+                    mid = ((p[0] + q[0]) / 2, (p[1] + q[1]) / 2, (p[2] + q[2]) / 2)
+                    if shown_at(mid):
+                        a, b = cam.project(p), cam.project(q)
+                        if a and b:
+                            draw.line((a[0], a[1], b[0], b[1]), fill=(255, 215, 0), width=2)
+            label(img, f"missing {name}: red = depth saw it, cyan = ARKit had it, yellow = open edges")
+            path = os.path.join(pkg.out, f"missing_{name}.png")
+            img.save(path)
+            print(path)
+    print(f"done in {time.time() - started:.0f} s")
+    return result
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1011,8 +1526,12 @@ def archive_bytes(base, textured):
     return out.getvalue()
 
 
-def synthetic_room(step=0.05):
-    """A 3 x 4 x 2.5 m room turned by 20 degrees, with a table; every surface has its own atlas tile."""
+HOLE = (1.25, 1.75, 1.0, 1.5)  # the self-test model's hole in wall 0: u and v ranges (m)
+
+
+def synthetic_room(step=0.05, hole=False, table=True):
+    """A 3 x 4 x 2.5 m room turned by 20 degrees, with a table; every surface has its own atlas tile.
+    `hole` cuts a 0.5 x 0.5 m hole into wall 0 (HOLE); `table=False` leaves the table out."""
     yaw = math.radians(20)
     ca, sa = math.cos(yaw), math.sin(yaw)
 
@@ -1033,6 +1552,8 @@ def synthetic_room(step=0.05):
         ((-W / 2, H, -D / 2), (1, 0, 0), (0, 0, 1), W, D, (0, -1, 0), 3, -1),
         ((-0.5, 0.75, 0.3), (1, 0, 0), (0, 0, -1), 1.0, 0.6, (0, 1, 0), 4, 5),
     ]
+    if not table:
+        quads = quads[:6]
     atlas_size = 1024
     tiles = 3
     tile = atlas_size // tiles
@@ -1065,6 +1586,9 @@ def synthetic_room(step=0.05):
                 colors.extend(SURFACE_COLORS[cls])
         for j in range(nv):
             for i in range(nu):
+                if hole and q == 0 and HOLE[0] < (i + 0.5) * su / nu < HOLE[1] \
+                        and HOLE[2] < (j + 0.5) * sv / nv < HOLE[3]:
+                    continue
                 a = first + j * (nu + 1) + i
                 b, c, d = a + 1, a + nu + 2, a + nu + 1
                 indices.extend((a, b, c, a, c, d))
@@ -1092,27 +1616,31 @@ def cmd_selftest(args):
     started = time.time()
     folder = os.path.join(OUT_ROOT, "_selftest")
     os.makedirs(folder, exist_ok=True)
-    mesh, textured, atlas, world, rot = synthetic_room(step=args.step)
+    # The model has a hole in wall 0 and lacks the table; ARKit's mesh and the depth maps have both.
+    mesh, textured, atlas, world, rot = synthetic_room(step=args.step, hole=True, table=False)
+    full, _, _, _, _ = synthetic_room(step=args.step)
     print(f"synthetic room: {mesh.vertex_count:,} vertices, {mesh.face_count:,} triangles")
     files = {}
     files["mesh.bin"] = archive_bytes(mesh, textured)
     buf = io.BytesIO()
     atlas.save(buf, "JPEG", quality=90)
     files["atlas.jpg"] = buf.getvalue()
-    files["scaffold.bin"] = archive_bytes(mesh, None)
+    files["scaffold.bin"] = archive_bytes(full, None)
 
     # Keyframes: ARKit-style camera-to-world (columns right, up, back, position), 1920x1440 intrinsics.
     width, height, focal = 1920, 1440, 1450.0
     intrinsics = [focal, 0, 0, 0, focal, 0, width / 2, height / 2, 1]
     keyframes, gains, aligned = [], [], []
     tex_pkg_atlas = atlas
-    for i, (look, pitch) in enumerate(((0, 0), (90, 10), (180, -15), (270, 35), (45, -50), (135, 20))):
+    views = [(0, 0, None), (90, 10, None), (180, -15, None), (270, 35, None), (45, -50, None), (135, 20, None),
+             (0, -35, (0.0, 1.6, 1.2)), (180, -35, (0.0, 1.6, -1.2))]  # the last two look down at the table
+    for i, (look, pitch, at) in enumerate(views):
         yaw = math.radians(look)
         forward = rot(normalize((math.sin(yaw) * math.cos(math.radians(pitch)), math.sin(math.radians(pitch)),
                                  -math.cos(yaw) * math.cos(math.radians(pitch)))))
         right = normalize(cross(forward, (0.0, 1.0, 0.0)))
         up = cross(right, forward)
-        eye = world(0.3 * math.cos(i), 1.4, 0.4 * math.sin(i))
+        eye = world(*at) if at else world(0.3 * math.cos(i), 1.4, 0.4 * math.sin(i))
         back = scale(forward, -1.0)
         transform = [*right, 0.0, *up, 0.0, *back, 0.0, *eye, 1.0]
         stem = f"kf_{i:04d}"
@@ -1126,7 +1654,11 @@ def cmd_selftest(args):
         buf = io.BytesIO()
         photo.save(buf, "JPEG", quality=85)
         files[f"photos/{stem}.jpg"] = buf.getvalue()
-        depth = array("H", [(2 << 14) | (1500 + (x * 7 + y * 3) % 2500) for y in range(192) for x in range(256)])
+        # LiDAR depth of the full room (with the table), high confidence.
+        zbuf = depth_buffer(full, depth_camera(keyframes[-1], transform))
+        depth = array("H", [(2 << 14) | int(z * 1000) if 0.1 < z < 16 else 0 for z in zbuf.getdata()])
+        if sys.byteorder != "little":
+            depth.byteswap()
         compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
         files[f"depth/{stem}.dmap".replace(".dmap", ".depth")] = compressor.compress(depth.tobytes()) + compressor.flush()
         gains.append({"id": i, "rgb": [1.0 + 0.05 * i, 1.0, 0.95]})
@@ -1164,8 +1696,8 @@ def cmd_selftest(args):
                      "facesWithPhoto": sum(1 for v in textured.face_keyframes if v >= 0),
                      "facesWithoutPhoto": sum(1 for v in textured.face_keyframes if v < 0), "photosUsed": 6},
         "notes": ["Synthetic package for the self-test."],
-        "capture": {"keyframes": 6, "depthFrames": 240, "bytes": 123456789, "photos": 6, "depthMaps": 6,
-                    "hasProcessingReport": True},
+        "capture": {"keyframes": len(views), "depthFrames": 240, "bytes": 123456789, "photos": len(views),
+                    "depthMaps": len(views), "hasProcessingReport": True},
         "files": sorted(files)}).encode()
 
     path = os.path.join(folder, "RoomScan-selftest-debug.zip")
@@ -1197,6 +1729,20 @@ def cmd_selftest(args):
     diff = sum(abs(a - b) for pa, pb in zip(photo.resize((128, 96)).getdata(), model.resize((128, 96)).getdata())
                for a, b in zip(pa, pb)) / (128 * 96 * 3)
     assert diff < 12, f"keyframe re-render differs by {diff:.1f}"
+
+    # missing: the hole is one open-edge loop of 2 m, the table is surface the depth maps saw in front of
+    # the model (the floor under it), and ARKit's mesh has both (0.6 + 0.25 m2).
+    found = cmd_missing(pkg, argparse.Namespace(views="iso1", size=args.size, step=2, every=1, confidence=1,
+                                                max_depth=5.0, min_views=2, top=5, jobs=1))
+    hole_center = world(0.0, (HOLE[2] + HOLE[3]) / 2, -2.0)
+    holes = [loop for loop in found["loops"] if 1.6 < loop["perimeter"] < 2.4
+             and length(sub(loop["center"], hole_center)) < 0.15]
+    assert len(holes) == 1, f"hole loops: {[(round(l['perimeter'], 2), l['center']) for l in found['loops'][:5]]}"
+    table_center = world(0.0, 0.75, 0.0)
+    tables = [piece for piece in found["missing"] if length(sub(piece["center"], table_center)) < 0.35]
+    assert tables and tables[0]["front"], f"table not found: {found['missing'][:5]}"
+    assert 0.55 < found["arkit_missing_area"] < 1.25, f"ARKit-only area {found['arkit_missing_area']:.2f} m2"
+    images += [os.path.join(pkg.out, "missing_iso1.png")]
     print(f"selftest passed: {len(images)} images in {time.time() - started:.0f} s (mean photo diff {diff:.1f})")
 
 
@@ -1219,6 +1765,17 @@ def main():
     p = sub_parsers.add_parser("path", help="camera path on the plan")
     p.add_argument("package")
     p.add_argument("--size", default="1280x960")
+    p = sub_parsers.add_parser("missing", help="surface ARKit or the depth maps saw that the model lacks; holes")
+    p.add_argument("package")
+    p.add_argument("--views", default="all", help="images: all, none, iso, walls, plan, iso1..4, wall1..4")
+    p.add_argument("--size", default="1280x960")
+    p.add_argument("--step", type=int, default=2, help="use every n-th depth pixel in x and y (default 2)")
+    p.add_argument("--every", type=int, default=1, help="use every n-th keyframe (default all)")
+    p.add_argument("--confidence", type=int, default=1, help="lowest LiDAR confidence used, 0-2 (fusion: 1)")
+    p.add_argument("--max-depth", type=float, default=5.0, help="farthest depth used in meters (fusion: 5)")
+    p.add_argument("--min-views", type=int, default=2, help="photos that must see a missing spot (default 2)")
+    p.add_argument("--top", type=int, default=12, help="how many pieces and holes to list")
+    p.add_argument("--jobs", type=int, default=0, help="worker processes (default: all cores)")
     p = sub_parsers.add_parser("selftest", help="check the tool on a synthetic package")
     p.add_argument("--size", default="640x480")
     p.add_argument("--step", type=float, default=0.05, help="grid step of the synthetic room in meters")
@@ -1227,7 +1784,8 @@ def main():
         cmd_selftest(args)
         return
     pkg = Package(args.package)
-    {"info": cmd_info, "render": cmd_render, "photo": cmd_photo, "path": cmd_path}[args.command](pkg, args)
+    {"info": cmd_info, "render": cmd_render, "photo": cmd_photo, "path": cmd_path,
+     "missing": cmd_missing}[args.command](pkg, args)
 
 
 if __name__ == "__main__":
