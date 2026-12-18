@@ -154,8 +154,6 @@ enum ScanProcessor {
         return "photos (\(width)×\(height), \(megapixels) MP)"
     }
 
-    /// A tip when few photos look up (by more than 20°): high walls, upper corners and the ceiling then
-    /// end up missing or blurry.
     /// Advice when tracking drifted far. In 12 MP mode the camera runs at 30 instead of 60 frames per
     /// second, and tracking drifted about five times as much in a test.
     private static func driftTip(_ a: PoseRefiner.Alignment, keyframes: [Keyframe]) -> String? {
@@ -170,6 +168,8 @@ enum ScanProcessor {
             + "in view, and cover the room in one steady pass."
     }
 
+    /// A tip when few photos look up (by more than 20°): high walls, upper corners and the ceiling then
+    /// end up missing or blurry.
     private static func lookUpAdvice(_ keyframes: [Keyframe]) -> String? {
         guard keyframes.count >= 20 else { return nil }
         // The camera looks down −Z, so its view direction's height is −(third column).y.
@@ -197,9 +197,8 @@ enum ScanProcessor {
         }
         let droppedPhotos = a.droppedKeyframeIDs.count
         if droppedPhotos > 0 || a.droppedDepthFrames > 0 {
-            text += " Tracking drifted a lot in this scan: \(droppedPhotos) photos and \(a.droppedDepthFrames) "
-                + "depth frames could not be lined up and were left out, so they don't double walls or smear "
-                + "the texture."
+            text += " \(droppedPhotos) photos and \(a.droppedDepthFrames) depth frames could not be lined up and "
+                + "were left out, so they don't double walls or smear the texture."
         }
         return text
     }

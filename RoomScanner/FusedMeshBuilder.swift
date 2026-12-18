@@ -81,6 +81,7 @@ enum FusedMeshBuilder {
 
         // Integrate in batches: decode a batch in parallel, then fuse it into all blocks in parallel.
         let frameCount = frames.count
+        var usedFrames = 0
         var start = 0
         while start < frameCount {
             let end = min(start + framesPerBatch, frameCount)
@@ -94,6 +95,7 @@ enum FusedMeshBuilder {
                 decoded[k] = TSDFVolume.Frame(map: map, worldToCamera: pose.inverse, position: position)
             }
             let batch = decoded.compactMap { $0 }
+            usedFrames += batch.count
             decoded.deinitialize()
             decoded.deallocate()
             volume.integrate(batch, fullWeightDepth: detail.fullWeightDepth, maxDepth: maxDepth)
@@ -136,7 +138,8 @@ enum FusedMeshBuilder {
         progress(1)
 
         let size = voxel < 0.015 ? "1 cm" : (voxel < 0.025 ? "2 cm" : "3 cm")
-        var note = "Detailed mesh from \(frameCount) depth frames at \(size), with ARKit's mesh filling what they "
+        let framesText = usedFrames < frameCount ? "\(usedFrames) of \(frameCount)" : "\(frameCount)"
+        var note = "Detailed mesh from \(framesText) depth frames at \(size), with ARKit's mesh filling what they "
             + "barely saw: \(mesh.triangleCount.formatted()) triangles (\(extracted.formatted()) before simplifying)."
         if filled.holes > 0 {
             note += " Closed \(filled.holes.formatted()) small holes."
@@ -145,7 +148,7 @@ enum FusedMeshBuilder {
             note += " The scanned area was too large for \(detail.title) detail, so a coarser grid was used."
         }
         let stats = ProcessingReport.Fusion(voxelSize: voxel, truncation: volume.truncation,
-                                            blocks: volume.blocks.count, depthFrames: frameCount,
+                                            blocks: volume.blocks.count, depthFrames: usedFrames,
                                             priorNormalSign: sign, extractedTriangles: extracted,
                                             afterCleanupTriangles: afterCleanup, finalTriangles: mesh.triangleCount,
                                             depthBlocks: depthBlocks, supportCells: seen.count,
@@ -192,7 +195,6 @@ enum FusedMeshBuilder {
         return cells
     }
 
-    /// The cells (keys) that one frame's high-confidence depth falls in, every second pixel.
     /// The frame's camera-to-world after alignment; nil when alignment left the frame out.
     private static func correctedPose(of map: DepthMap, frame i: Int, _ corrections: [simd_float4x4?]?) -> simd_float4x4? {
         guard let corrections, i < corrections.count else { return map.transform }
@@ -200,6 +202,7 @@ enum FusedMeshBuilder {
         return correction * map.transform
     }
 
+    /// The cells (keys) that one frame's high-confidence depth falls in, every second pixel.
     private static func supportKeys(of map: DepthMap, pose: simd_float4x4) -> [Int64] {
         var keys = Set<Int64>()
         let inverseCell = 1 / supportCell

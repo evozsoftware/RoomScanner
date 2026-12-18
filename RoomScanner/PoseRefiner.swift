@@ -136,7 +136,13 @@ enum PoseRefiner {
 
         // 2. Frames without a match: start again from the correction of the matched frames nearest in
         // time, so a frame that drifted further than one ICP may move can still be lined up.
-        let neighbors = Neighbors(estimates: estimates, times: times)
+        var matchedEntries: [(time: Double, correction: simd_float4x4)] = []
+        for i in 0..<total {
+            if let estimate = estimates[i] {
+                matchedEntries.append((times[i], estimate.correction))
+            }
+        }
+        let neighbors = Neighbors(matchedEntries)
         let predictions: [Prediction?] = (0..<total).map { i in
             estimates[i] == nil ? neighbors.predict(at: times[i]) : nil
         }
@@ -201,10 +207,17 @@ enum PoseRefiner {
             placed[i] = true
         }
 
-        // 4. No match nearby: a close neighbor's correction, or nothing.
+        // 4. No match nearby: the smoothed correction of the placed frames around it (the retry's
+        // matches included) if one is close in time, or nothing.
+        var placedEntries: [(time: Double, correction: simd_float4x4)] = []
+        for i in 0..<total where placed[i] {
+            placedEntries.append((times[i], smoothed[i]))
+        }
+        let placedNeighbors = Neighbors(placedEntries)
         var placedFromNeighbors = 0
         for i in 0..<total where !placed[i] {
-            guard let prediction = predictions[i], prediction.gap <= maxFallbackGap else { continue }
+            guard let prediction = placedNeighbors.predict(at: times[i]), prediction.gap <= maxFallbackGap
+            else { continue }
             smoothed[i] = prediction.correction
             placed[i] = true
             placedFromNeighbors += 1
@@ -265,21 +278,19 @@ enum PoseRefiner {
         let gap: Double
     }
 
-    /// The matched frames in time order, for guessing the correction of a frame between them.
+    /// Frames with a known correction in time order, for guessing the correction of a frame between them.
     private struct Neighbors {
         private var times: [Double] = []
         private var rotations: [SIMD3<Float>] = []
         private var translations: [SIMD3<Float>] = []
 
-        init(estimates: UnsafeMutableBufferPointer<Estimate?>, times all: UnsafeMutableBufferPointer<Double>) {
-            var matched: [(time: Double, correction: simd_float4x4)] = []
-            for i in 0..<estimates.count {
-                if let estimate = estimates[i] {
-                    matched.append((all[i], estimate.correction))
-                }
-            }
-            matched.sort { $0.time < $1.time }
-            for entry in matched {
+        /// `entries`: the time and correction of every frame whose correction is known, in any order.
+        init(_ entries: [(time: Double, correction: simd_float4x4)]) {
+            let sorted = entries.sorted { $0.time < $1.time }
+            times.reserveCapacity(sorted.count)
+            rotations.reserveCapacity(sorted.count)
+            translations.reserveCapacity(sorted.count)
+            for entry in sorted {
                 times.append(entry.time)
                 rotations.append(PoseRefiner.rotationVector(PoseRefiner.upperLeft(entry.correction)))
                 let c = entry.correction.columns.3
