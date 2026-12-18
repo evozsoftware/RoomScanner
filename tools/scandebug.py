@@ -11,6 +11,8 @@ Needs Python 3.9+ and Pillow. Commands:
   missing  PACKAGE [options]    surface that ARKit's mesh or the keyframe depth maps saw but the model
                                 lacks (thin legs, missed furniture), the model's holes (open-edge loops),
                                 and images that mark them (cyan ARKit, red depth, yellow holes)
+  poses    PACKAGE [options]    tracking quality: how far each photo's depth lies from ARKit's mesh at
+                                its raw pose and after alignment, over time
   selftest                      builds a synthetic package and runs every command on it
 
 PACKAGE is the debug zip or its unzipped folder. Images go to debug/out/<package name>/.
@@ -271,13 +273,17 @@ class Package:
             frames = manifest.get("keyframes", [])
             aligned = {}
             processing = self.processing or {}
-            for k in (processing.get("alignment") or {}).get("keyframes", []):
+            alignment = processing.get("alignment") or {}
+            for k in alignment.get("keyframes", []):
                 aligned[k["id"]] = k
+            dropped = set(alignment.get("droppedKeyframes") or [])
             for k in frames:
                 a = aligned.get(k["id"])
                 k["aligned"] = a["transform"] if a else None
                 k["shiftMM"] = num(a["shiftMM"]) if a else None
                 k["angleDegrees"] = num(a["angleDegrees"]) if a else None
+                # Left out by alignment (couldn't be lined up): not used for the model or texture.
+                k["dropped"] = k["id"] in dropped
             self.cache["keyframes"] = frames
         return self.cache["keyframes"]
 
@@ -824,6 +830,17 @@ def cmd_path(pkg, args):
     return [path]
 
 
+def camera_rate(times):
+    """30 or 60 (frames per second) from frame timestamps: at 60 fps some gaps are odd multiples of
+    1/60 s, at 30 fps none are. None when there are too few gaps."""
+    gaps = [b - a for a, b in zip(times, times[1:]) if 0 < b - a < 1.0]
+    steps = [round(g * 60) for g in gaps if abs(g * 60 - round(g * 60)) < 0.15]
+    if len(steps) < 20:
+        return None
+    odd = sum(1 for n in steps if n % 2 == 1)
+    return 60 if odd > len(steps) * 0.05 else 30
+
+
 def cmd_info(pkg, args):
     r = pkg.report
     app = r.get("app", {})
@@ -862,10 +879,28 @@ def cmd_info(pkg, args):
             print(f"  alignment {a['alignedKeyframes']} photos, {a['alignedDepthFrames']} depth frames aligned; "
                   f"median shift {num(a['medianShiftMM']):.1f} mm; distance to ARKit mesh "
                   f"{num(a['errorBeforeMM']):.1f} -> {num(a['errorAfterMM']):.1f} mm")
-            shifts = [num(v, 0.0) for v in a.get("depthShiftsMM", [])]
+            dropped_depth = set(a.get("droppedDepthFrames") or [])
+            dropped_photos = a.get("droppedKeyframes") or []
+            all_shifts = [num(v, 0.0) for v in a.get("depthShiftsMM", [])]
+            shifts = [v for i, v in enumerate(all_shifts) if i not in dropped_depth]
             if shifts:
                 print(f"  depth-frame shifts mm: median {percentile(shifts, 50):.1f}, 90% {percentile(shifts, 90):.1f}, "
                       f"max {max(shifts):.1f}")
+            if "droppedDepthFrames" in a:
+                print(f"  drift     {a.get('matchedFromNeighbors', 0)} frames matched from their neighbors' correction, "
+                      f"{a.get('placedFromNeighbors', 0)} took a neighbor's correction; left out "
+                      f"{len(dropped_photos)} photos and {len(dropped_depth)} depth frames")
+                if dropped_photos:
+                    print("            photos left out: " + ", ".join(f"#{i}" for i in dropped_photos[:30])
+                          + (" ..." if len(dropped_photos) > 30 else ""))
+            median_shift = num(a["medianShiftMM"], 0.0)
+            if median_shift > 30:
+                warnings.append(f"Tracking drifted a lot: frames had to move {median_shift:.0f} mm (a good scan: "
+                                "10-25 mm). Run `poses` to see when; white walls and long scans drift most.")
+                unaligned = sum(1 for v in all_shifts if v == 0)
+                if "droppedDepthFrames" not in a and unaligned:
+                    warnings.append(f"{unaligned} depth frames were used uncorrected although tracking drifted: "
+                                    "walls may double. Reprocess with build b44ec43 or later.")
             moved = sorted(a.get("keyframes", []), key=lambda k: -num(k["shiftMM"], 0.0))[:5]
             if moved:
                 print("  largest photo shifts: " + ", ".join(
@@ -955,6 +990,12 @@ def cmd_info(pkg, args):
         if lost:
             warnings.append(f"{len(lost)} depth-frame gaps span a real move ({sum(lost):.0f} s): depth is missing "
                             "there (pauses, lost tracking, or the phone moved too fast).")
+        fps = camera_rate(times)
+        if fps:
+            print(f"  camera    about {fps} frames per second (from the frame timestamps)")
+            if fps == 30:
+                warnings.append("The camera ran at 30 frames per second (12 MP mode): ARKit's tracking drifts more "
+                                "than at 60. Check with `poses`; for whole rooms, 12 MP photos off is safer.")
     _, textured = pkg.models()
     if textured is not None and textured.face_keyframes is not None:
         counts = {}
@@ -1091,17 +1132,33 @@ def dilate(keys):
 _WORKER_PACKAGES = {}
 
 
+def worker_package(path):
+    """The package opened once per worker process."""
+    pkg = _WORKER_PACKAGES.get(path)
+    if pkg is None:
+        pkg = Package(path)
+        _WORKER_PACKAGES.clear()
+        _WORKER_PACKAGES[path] = pkg
+    return pkg
+
+
+def run_jobs(function, jobs, workers=0):
+    """function(job) for every job, in worker processes when there are several."""
+    workers = max(1, min(workers or os.cpu_count() or 1, len(jobs)))
+    if workers > 1 and len(jobs) > 4:
+        from multiprocessing import Pool
+        with Pool(workers) as pool:
+            return list(pool.imap_unordered(function, jobs))
+    return [function(job) for job in jobs]
+
+
 def depth_observations(job):
     """One keyframe's depth map against the model, for `missing` (runs in worker processes): returns
     (keyframe id, number of samples, [(cell key, where)]) for every step-th pixel with confidence and
     depth in range. `where` says whether the sample lies on, in front of or behind the model seen from
     the depth camera, or where the model has nothing."""
     path, ident, step, min_confidence, max_depth = job
-    pkg = _WORKER_PACKAGES.get(path)
-    if pkg is None:
-        pkg = Package(path)
-        _WORKER_PACKAGES.clear()
-        _WORKER_PACKAGES[path] = pkg
+    pkg = worker_package(path)
     base, _ = pkg.models()
     k = pkg.keyframe(ident)
     depth = pkg.depth(k) if k is not None else None
@@ -1311,19 +1368,12 @@ def cmd_missing(pkg, args):
             print(f"  {n:2d}. {text}")
 
     # 2. The keyframe depth maps: samples away from the model, by where they lie against it.
-    keyframes = pkg.keyframes()[::max(1, args.every)]
+    keyframes = [k for k in pkg.keyframes() if not k.get("dropped")][::max(1, args.every)]
     jobs = [(pkg.path, k["id"], args.step, args.confidence, args.max_depth) for k in keyframes]
     seen = {}  # cell key -> [photos, front, behind, no model]
     samples = matched = 0
     if jobs and pkg.depth(keyframes[0]) is not None:
-        workers = max(1, min(args.jobs or os.cpu_count() or 1, len(jobs)))
-        if workers > 1 and len(jobs) > 4:
-            from multiprocessing import Pool
-            with Pool(workers) as pool:
-                outputs = pool.imap_unordered(depth_observations, jobs)
-                outputs = list(outputs)
-        else:
-            outputs = [depth_observations(job) for job in jobs]
+        outputs = run_jobs(depth_observations, jobs, args.jobs)
         for _, count, observations in outputs:
             samples += count
             mine = {}
@@ -1452,6 +1502,102 @@ def cmd_missing(pkg, args):
 
 # --------------------------------------------------------------------------------------------------
 # Helpers
+
+# --------------------------------------------------------------------------------------------------
+# poses: tracking quality
+
+def depth_fit(depth, k, mesh, transform, step):
+    """How far the keyframe's depth samples lie from the mesh seen from `transform` (its depth camera):
+    (median signed mm, median distance mm, share within 2 cm, samples). Positive = depth behind the mesh.
+    Samples more than 30 cm off don't count (they see something the mesh lacks)."""
+    w, h, mm, conf = depth
+    zbuf = depth_buffer(mesh, depth_camera(k, transform)).load()
+    residuals = []
+    for y in range(step // 2, h, step):
+        for x in range(step // 2, w, step):
+            i = y * w + x
+            if conf[i] < 2:
+                continue
+            z = mm[i] * 0.001
+            if z <= 0.2 or z > 4.0:
+                continue
+            model = zbuf[x, y]
+            if model >= EMPTY:
+                continue
+            r = z - model
+            if abs(r) < 0.3:
+                residuals.append(r)
+    if not residuals:
+        return None
+    residuals.sort()
+    distances = sorted(abs(r) for r in residuals)
+    return (residuals[len(residuals) // 2] * 1000, distances[len(distances) // 2] * 1000,
+            sum(1 for d in distances if d < 0.02) / len(distances), len(residuals))
+
+
+def pose_fit(job):
+    """One keyframe against ARKit's mesh at its raw and its aligned depth pose (worker process)."""
+    path, ident, step = job
+    pkg = worker_package(path)
+    k = pkg.keyframe(ident)
+    depth = pkg.depth(k) if k is not None else None
+    scaffold = pkg.scaffold()
+    if depth is None or scaffold is None:
+        return ident, None, None
+    raw = depth_fit(depth, k, scaffold, list(k["depthTransform"]), step)
+    aligned = depth_fit(depth, k, scaffold, corrected_depth_transform(k), step) if k.get("aligned") else None
+    return ident, raw, aligned
+
+
+def cmd_poses(pkg, args):
+    """Tracking quality: each photo's depth against ARKit's mesh at its raw pose and after alignment."""
+    started = time.time()
+    if pkg.scaffold() is None:
+        sys.exit("The package has no scaffold.bin (ARKit's mesh)")
+    keyframes = sorted(pkg.keyframes(), key=lambda k: num(k.get("timestamp"), 0.0))[::max(1, args.every)]
+    if not keyframes or pkg.depth(keyframes[0]) is None:
+        sys.exit("The package has no depth maps")
+    results = {ident: (raw, aligned) for ident, raw, aligned in
+               run_jobs(pose_fit, [(pkg.path, k["id"], args.step) for k in keyframes], args.jobs)}
+    t0 = num(keyframes[0].get("timestamp"), 0.0)
+    print("Photo depth against ARKit's mesh: median distance in mm (share within 2 cm), "
+          "at the raw pose and after alignment")
+    print("   id   time s   raw          aligned      shift mm")
+    rows = []
+    for k in keyframes:
+        raw, aligned = results.get(k["id"], (None, None))
+        if raw is None:
+            continue
+        flag = "left out" if k.get("dropped") else ("no correction" if not k.get("shiftMM") else "")
+        rows.append((num(k.get("timestamp"), 0.0) - t0, raw, aligned, k))
+        after = f"{aligned[1]:6.1f} ({aligned[2]:.0%})" if aligned else "     -      "
+        shift = num(k.get("shiftMM"), 0.0) if k.get("shiftMM") is not None else float("nan")
+        if args.all or raw[1] > 25 or (aligned and aligned[1] > 20) or flag:
+            print(f"  {k['id']:4d}  {rows[-1][0]:6.0f}   {raw[1]:6.1f} ({raw[2]:.0%})  {after}  {shift:6.0f}  {flag}")
+    if not rows:
+        sys.exit("No photo depth overlaps ARKit's mesh")
+    print("  (only photos more than 25 mm off are listed; --all lists every one)" if not args.all else "")
+    print("Over time (30 s steps): median raw -> aligned distance, mm")
+    buckets = {}
+    for t, raw, aligned, _ in rows:
+        buckets.setdefault(int(t // 30), []).append((raw[1], aligned[1] if aligned else raw[1]))
+    for b in sorted(buckets):
+        values = buckets[b]
+        print(f"  {b * 30:4d}-{b * 30 + 30:<4d} s  {percentile([v[0] for v in values], 50):6.1f} -> "
+              f"{percentile([v[1] for v in values], 50):6.1f}  ({len(values)} photos)")
+    raw_median = percentile([r[1][1] for r in rows], 50)
+    used = [r for r in rows if not r[3].get("dropped")]
+    aligned_median = percentile([(r[2] or r[1])[1] for r in used], 50) if used else float("nan")
+    off = sum(1 for r in rows if r[1][1] > 40)
+    print(f"Summary   raw {raw_median:.1f} mm, after alignment {aligned_median:.1f} mm (photos used); "
+          f"{off} of {len(rows)} photos more than 40 mm off at their raw pose; {time.time() - started:.0f} s")
+    if raw_median > 25:
+        print(f"  ! ARKit's tracking drifted: at their raw pose the photos lie {raw_median:.0f} mm from ARKit's mesh "
+              "(a good scan: about 10 mm). Walls double and the texture smears where frames stay off.")
+    if aligned_median > 20:
+        print(f"  ! Even after alignment the photos lie {aligned_median:.0f} mm off.")
+    return {"raw": raw_median, "aligned": aligned_median, "rows": len(rows)}
+
 
 def parse_size(text):
     try:
@@ -1643,26 +1789,30 @@ def cmd_selftest(args):
         eye = world(*at) if at else world(0.3 * math.cos(i), 1.4, 0.4 * math.sin(i))
         back = scale(forward, -1.0)
         transform = [*right, 0.0, *up, 0.0, *back, 0.0, *eye, 1.0]
+        true_transform = transform
+        if i == 5:  # tracking drifted: ARKit put photo 5 8 cm behind where it was taken; alignment fixed it
+            true_transform = [*right, 0.0, *up, 0.0, *back, 0.0, *add(eye, scale(forward, 0.08)), 1.0]
         stem = f"kf_{i:04d}"
         keyframes.append({"id": i, "image": f"{stem}.heic", "depth": f"{stem}.dmap", "transform": transform,
                           "intrinsics": intrinsics, "width": width, "height": height,
                           "depthTransform": transform, "depthIntrinsics": [focal / 7.5, focal / 7.5, 128, 96],
                           "depthWidth": 256, "depthHeight": 192, "timestamp": 100.0 + 2 * i,
                           "motionBlur": 0.5 * i})
-        cam = Camera.from_keyframe(transform, intrinsics, (width, height), (1024, 768))
+        cam = Camera.from_keyframe(true_transform, intrinsics, (width, height), (1024, 768))
         photo = render(textured, cam, atlas=tex_pkg_atlas, cull=True, background=(20, 20, 20))
         buf = io.BytesIO()
         photo.save(buf, "JPEG", quality=85)
         files[f"photos/{stem}.jpg"] = buf.getvalue()
         # LiDAR depth of the full room (with the table), high confidence.
-        zbuf = depth_buffer(full, depth_camera(keyframes[-1], transform))
+        zbuf = depth_buffer(full, depth_camera(keyframes[-1], true_transform))
         depth = array("H", [(2 << 14) | int(z * 1000) if 0.1 < z < 16 else 0 for z in zbuf.getdata()])
         if sys.byteorder != "little":
             depth.byteswap()
         compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
         files[f"depth/{stem}.dmap".replace(".dmap", ".depth")] = compressor.compress(depth.tobytes()) + compressor.flush()
         gains.append({"id": i, "rgb": [1.0 + 0.05 * i, 1.0, 0.95]})
-        aligned.append({"id": i, "transform": transform, "shiftMM": 3.0 * i, "angleDegrees": 0.1 * i})
+        aligned.append({"id": i, "transform": true_transform, "shiftMM": 80.0 if i == 5 else 3.0 * i,
+                        "angleDegrees": 0.1 * i})
     files["capture.json"] = json.dumps({"version": 1, "keyframes": keyframes}).encode()
     frames = []
     for i in range(240):
@@ -1679,7 +1829,9 @@ def cmd_selftest(args):
         "seconds": {"align": 4.2, "mesh": 30.5, "colors": 3.1, "texture": 12.0, "total": 50.0},
         "alignment": {"alignedKeyframes": 6, "alignedDepthFrames": 230, "medianShiftMM": 6.5,
                       "errorBeforeMM": 14.2, "errorAfterMM": 6.1, "keyframes": aligned,
-                      "depthShiftsMM": [2.0 + (i % 17) for i in range(240)] + ["nan"]},
+                      "depthShiftsMM": [2.0 + (i % 17) for i in range(240)] + ["nan"],
+                      "matchedFromNeighbors": 2, "placedFromNeighbors": 1, "droppedKeyframes": [],
+                      "droppedDepthFrames": [3, 4]},
         "fusion": {"voxelSize": 0.01, "truncation": 0.04, "blocks": 30000, "depthFrames": 240,
                    "priorNormalSign": 1, "extractedTriangles": 800000, "afterCleanupTriangles": 790000,
                    "finalTriangles": mesh.face_count},
@@ -1743,6 +1895,12 @@ def cmd_selftest(args):
     assert tables and tables[0]["front"], f"table not found: {found['missing'][:5]}"
     assert 0.55 < found["arkit_missing_area"] < 1.25, f"ARKit-only area {found['arkit_missing_area']:.2f} m2"
     images += [os.path.join(pkg.out, "missing_iso1.png")]
+
+    # poses: photo 5 lies 8 cm off at its raw pose and fits after alignment; the others fit at both.
+    _, raw5, aligned5 = pose_fit((pkg.path, 5, 4))
+    assert raw5 and raw5[1] > 30 and aligned5 and aligned5[1] < 5, f"photo 5 fit: raw {raw5}, aligned {aligned5}"
+    fit = cmd_poses(pkg, argparse.Namespace(step=4, every=1, all=True, jobs=1))
+    assert fit["aligned"] < 5 and fit["raw"] < 5, f"pose fit {fit}"
     print(f"selftest passed: {len(images)} images in {time.time() - started:.0f} s (mean photo diff {diff:.1f})")
 
 
@@ -1776,6 +1934,12 @@ def main():
     p.add_argument("--min-views", type=int, default=2, help="photos that must see a missing spot (default 2)")
     p.add_argument("--top", type=int, default=12, help="how many pieces and holes to list")
     p.add_argument("--jobs", type=int, default=0, help="worker processes (default: all cores)")
+    p = sub_parsers.add_parser("poses", help="tracking quality: photo depth against ARKit's mesh, raw and aligned")
+    p.add_argument("package")
+    p.add_argument("--step", type=int, default=4, help="use every n-th depth pixel in x and y (default 4)")
+    p.add_argument("--every", type=int, default=1, help="use every n-th keyframe (default all)")
+    p.add_argument("--all", action="store_true", help="list every photo, not only those far off")
+    p.add_argument("--jobs", type=int, default=0, help="worker processes (default: all cores)")
     p = sub_parsers.add_parser("selftest", help="check the tool on a synthetic package")
     p.add_argument("--size", default="640x480")
     p.add_argument("--step", type=float, default=0.05, help="grid step of the synthetic room in meters")
@@ -1785,7 +1949,7 @@ def main():
         return
     pkg = Package(args.package)
     {"info": cmd_info, "render": cmd_render, "photo": cmd_photo, "path": cmd_path,
-     "missing": cmd_missing}[args.command](pkg, args)
+     "missing": cmd_missing, "poses": cmd_poses}[args.command](pkg, args)
 
 
 if __name__ == "__main__":

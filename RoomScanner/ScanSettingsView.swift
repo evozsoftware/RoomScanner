@@ -16,8 +16,10 @@ struct ScanSettingsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle("12 MP photos", isOn: $highResPhotos)
                         caption("Takes full-resolution 12 MP stills for the texture instead of 2 MP video frames. "
-                                + "Sharper, mostly in small rooms and up close, but uses more storage. "
-                                + "If the camera stutters, turn it off; the app also falls back to video frames by itself.")
+                                + "Sharper up close and in small rooms, but the camera then runs at 30 instead of 60 "
+                                + "frames per second, so tracking drifts more: in large or plain rooms walls can "
+                                + "double. Also uses more storage. Off is better for whole rooms. "
+                                + "If 12 MP fails, the app falls back to video frames by itself.")
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle("Lock white balance", isOn: $lockWhiteBalance)

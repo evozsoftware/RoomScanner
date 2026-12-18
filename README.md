@@ -91,6 +91,7 @@ python tools/scandebug.py render debug/... --mode patches,arkit --views iso  # w
 python tools/scandebug.py photo  debug/RoomScan-<date>-debug.zip 12 40      # one photo against the model seen from its camera
 python tools/scandebug.py path   debug/RoomScan-<date>-debug.zip            # where you walked and where every photo was taken
 python tools/scandebug.py missing debug/RoomScan-<date>-debug.zip           # what ARKit or the depth saw but the model lacks; holes
+python tools/scandebug.py poses  debug/RoomScan-<date>-debug.zip            # tracking: how far photos were off before / after alignment
 ```
 
 Images go to `debug/out/<package>/`. Render modes: `texture`, `plain` (shaded geometry, shows holes and steps without the photo's help), `photo` (vertex colors), `surface` (ARKit's surface types), `patches` (one color per photo), `arkit` (ARKit's mesh before our processing). Magenta means nothing there. `python tools/scandebug.py selftest` checks the tool on a synthetic room.
@@ -119,7 +120,7 @@ Source layout (`RoomScanner/`):
 | `DepthFrameRecorder.swift` | Appends depth frames to the capture's `depth.bin` on a background queue |
 | `CaptureFolder.swift` | A scan's raw capture: manifest, ARKit mesh, keyframes, depth frames |
 | `ScanProcessor.swift` | Finish and reprocess pipeline: align, mesh (ARKit or fused), colors, texture, summary |
-| `PoseRefiner.swift` | Point-to-plane ICP of photos and depth frames against ARKit's mesh, time smoothing |
+| `PoseRefiner.swift` | Point-to-plane ICP of photos and depth frames against ARKit's mesh, retry from neighbors' correction, time smoothing, leaves out frames it can't place |
 | `PointGrid.swift` | Uniform grid for nearest-point queries |
 | `TSDFVolume.swift` | Sparse-block TSDF volume (blocks around ARKit's mesh and what depth frames saw), depth integration |
 | `SurfaceNets.swift` | Surface extraction from the TSDF (Surface Nets) |
@@ -141,7 +142,7 @@ Source layout (`RoomScanner/`):
 | `ProgressCounter.swift` | Thread-safe progress for parallel work |
 | `CapturedMesh.swift` | Merged mesh model + extraction from ARMeshAnchors |
 | `MeshColorMode.swift` | Color modes (Texture / Photo / Surface type / Plain) + sRGB helpers |
-| `MeshPreview.swift` | SceneKit preview, tap hit test for measuring |
+| `MeshPreview.swift` | SceneKit preview: Outside (orbit, pinch flies in) and Inside (eye height) camera, front faces only (see-through walls), tap hit test for measuring |
 | `ResultView.swift` | Result screen |
 | `ScanMeasurement.swift` | Measuring tool model: two points, distance, horizontal / height |
 | `MeasurementMarkers.swift` | SceneKit dots and bar for a measurement |

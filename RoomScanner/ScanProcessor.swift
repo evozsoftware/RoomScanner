@@ -64,6 +64,9 @@ enum ScanProcessor {
             keyframes = alignment.keyframes
             depthCorrections = alignment.depthCorrections
             notes.append(alignmentNote(alignment, keyframes: input.count, depthFrames: depthFrames?.count ?? 0))
+            if let tip = driftTip(alignment, keyframes: input) {
+                notes.append(tip)
+            }
             diagnostics.seconds["align"] = CFAbsoluteTimeGetCurrent() - stepStart
         }
 
@@ -153,6 +156,20 @@ enum ScanProcessor {
 
     /// A tip when few photos look up (by more than 20°): high walls, upper corners and the ceiling then
     /// end up missing or blurry.
+    /// Advice when tracking drifted far. In 12 MP mode the camera runs at 30 instead of 60 frames per
+    /// second, and tracking drifted about five times as much in a test.
+    private static func driftTip(_ a: PoseRefiner.Alignment, keyframes: [Keyframe]) -> String? {
+        guard a.medianShift > PoseRefiner.unreliableShift else { return nil }
+        let stills = keyframes.filter { $0.imageWidth >= 3000 }.count
+        if stills * 2 > keyframes.count {
+            return "Tip: 12 MP photos run the camera at 30 instead of 60 frames per second, which makes tracking "
+                + "drift more. For whole rooms, turn 12 MP photos off in Settings, move slowly, and keep edges or "
+                + "furniture in view."
+        }
+        return "Tip: tracking drifts most on plain walls and in long scans. Move slowly, keep edges or furniture "
+            + "in view, and cover the room in one steady pass."
+    }
+
     private static func lookUpAdvice(_ keyframes: [Keyframe]) -> String? {
         guard keyframes.count >= 20 else { return nil }
         // The camera looks down −Z, so its view direction's height is −(third column).y.
@@ -174,6 +191,9 @@ enum ScanProcessor {
         if a.matchedFromNeighbors > 0 {
             text += " \(a.matchedFromNeighbors) of them had drifted too far to match on their own and were "
                 + "matched from their neighbors' correction."
+        }
+        if a.medianShift > PoseRefiner.unreliableShift {
+            text += " Tracking drifted a lot (a steady scan needs 10–25 mm)."
         }
         let droppedPhotos = a.droppedKeyframeIDs.count
         if droppedPhotos > 0 || a.droppedDepthFrames > 0 {

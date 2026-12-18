@@ -46,8 +46,10 @@ struct HelpView: View {
                 Section("Settings (gear button)") {
                     HelpRow("camera.aperture", "12 MP photos",
                             "Full-resolution stills instead of video frames for a sharper texture, mostly in small "
-                            + "rooms and up close. If 12 MP fails on your phone, the scan switches to video frames "
-                            + "by itself and the status card says so.")
+                            + "rooms and up close. In this mode the camera runs at 30 instead of 60 frames per "
+                            + "second, so tracking drifts more (in a test, photos were about 5 cm off instead of 1 cm "
+                            + "before alignment) and walls can double. For whole rooms, leave it off. If 12 MP fails "
+                            + "on your phone, the scan switches to video frames by itself and the status card says so.")
                     HelpRow("circle.lefthalf.striped.horizontal", "Lock white balance",
                             "Keeps the color balance fixed from Start to Finish so the photos match each other.")
                     HelpRow("cube.transparent", "Mesh detail",
