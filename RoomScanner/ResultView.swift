@@ -91,14 +91,23 @@ struct ResultView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     switch mode {
-                    case .afterScan:
-                        Button {
-                            saveName = ScanStore.defaultName()
-                            showSaveAlert = true
-                        } label: {
-                            Label(savedName == nil ? "Save" : "Saved", systemImage: savedName == nil ? "tray.and.arrow.down" : "checkmark")
+                    case .afterScan(_, let onNewScan):
+                        if savedName == nil {
+                            Button {
+                                saveName = ScanStore.defaultName()
+                                showSaveAlert = true
+                            } label: {
+                                Label("Save", systemImage: "tray.and.arrow.down")
+                            }
+                            .disabled(mesh.isEmpty || isSaving || reprocessor.isRunning)
+                        } else {
+                            // Saved: the scan is in the library, so Done closes the result and gets the camera
+                            // ready for the next scan (as New scan does).
+                            Button(action: onNewScan) {
+                                Label("Done", systemImage: "checkmark")
+                            }
+                            .disabled(reprocessor.isRunning || exporter.isExporting)
                         }
-                        .disabled(mesh.isEmpty || isSaving || savedName != nil || reprocessor.isRunning)
                     case .library(_, let onClose):
                         Button("Close", action: onClose)
                     }
@@ -346,7 +355,7 @@ struct ResultView: View {
                     }
                     .buttonStyle(.bordered)
 
-                    Button(role: .destructive, action: onNewScan) {
+                    Button(role: newScanRole, action: onNewScan) {
                         Label("New scan", systemImage: "plus")
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
@@ -355,13 +364,28 @@ struct ResultView: View {
                 }
                 .controlSize(.large)
 
-                Text("Continue goes back to scanning and adds to this scan. New scan discards it unless you saved it.")
+                Text(leaveHint)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
         .padding()
         .background(.bar)
+    }
+
+    /// New scan throws an unsaved scan away (red); once it is saved, it just starts the next one.
+    private var newScanRole: ButtonRole? {
+        savedName == nil ? ButtonRole.destructive : nil
+    }
+
+    /// The caption under Continue and New scan: how to leave this screen.
+    private var leaveHint: String {
+        if savedName == nil {
+            return "Save (top left) keeps this scan in the Library. Continue goes back to scanning and adds to "
+                + "this scan. New scan discards it unless you saved it."
+        }
+        return "Done (✓, top left) closes this result; the scan stays in the Library. Continue goes back to "
+            + "scanning and adds to it; New scan starts an empty one."
     }
 
     private var stats: some View {

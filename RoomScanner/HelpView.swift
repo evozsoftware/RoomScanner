@@ -67,6 +67,11 @@ struct HelpView: View {
                 }
 
                 Section("Viewing the result") {
+                    HelpRow("checkmark.circle", "Save and Done",
+                            "After a scan, Save (top left) keeps it in the Library. The button then turns into Done "
+                            + "(✓), which closes the result and gets the camera ready for the next scan. Continue "
+                            + "goes back to scanning and adds to this scan; New scan starts an empty one and throws "
+                            + "an unsaved scan away.")
                     HelpRow("photo", "Texture",
                             "The sharpest look: every surface shows the best photo of it. Photos that disagree with the "
                             + "others about a spot (something in front that LiDAR missed, a reflection) are skipped "
