@@ -32,6 +32,15 @@ enum FusedMeshBuilder {
     static let minSupportFrames = 3
     /// At most this share of `maxBlocks` goes to surface only the depth frames saw.
     static let maxDepthBlockShare = 4
+    /// A face counts as seen from the front when some camera position lies at least this far in front of
+    /// its plane (m); others are inside-out and removed (see `removeBackFacing`).
+    static let backFacingMargin: Float = 0.02
+    /// Rounds of averaging face normals through their vertices (about one voxel each) for the same test:
+    /// the ridges of an inside-out sheet tilt single faces toward the room, but not their surroundings.
+    static let backFacingSmoothing = 3
+    /// The averaged normal (a sum of three unit vectors) only counts where the normals around agree this
+    /// much: on thin things like cords they cancel out, and the face's own normal decides alone.
+    static let minSmoothedLength: Float = 1
 
     /// `corrections`: one per depth frame (nil = leave the frame out), or nil for none.
     static func build(scaffold: CapturedMesh, frames: DepthFrameFile, corrections: [simd_float4x4?]?,
@@ -82,6 +91,8 @@ enum FusedMeshBuilder {
         // Integrate in batches: decode a batch in parallel, then fuse it into all blocks in parallel.
         let frameCount = frames.count
         var usedFrames = 0
+        var cameraPositions: [SIMD3<Float>] = []
+        cameraPositions.reserveCapacity(frameCount)
         var start = 0
         while start < frameCount {
             let end = min(start + framesPerBatch, frameCount)
@@ -96,6 +107,7 @@ enum FusedMeshBuilder {
             }
             let batch = decoded.compactMap { $0 }
             usedFrames += batch.count
+            cameraPositions.append(contentsOf: batch.map { $0.position })
             decoded.deinitialize()
             decoded.deallocate()
             volume.integrate(batch, fullWeightDepth: detail.fullWeightDepth, maxDepth: maxDepth)
@@ -109,6 +121,9 @@ enum FusedMeshBuilder {
         guard surface.indices.count >= 300 else { return nil }
         let extracted = surface.indices.count / 3
 
+        // Inside-out sheets behind the walls (left by frames that saw a wall in different places) face
+        // away from every camera; nothing real does.
+        let backFacing = removeBackFacing(&surface, cameras: cameraPositions)
         removeSmallPieces(&surface)
         guard surface.indices.count >= 300 else { return nil }
         let afterCleanup = surface.indices.count / 3
@@ -144,6 +159,10 @@ enum FusedMeshBuilder {
         if filled.holes > 0 {
             note += " Closed \(filled.holes.formatted()) small holes."
         }
+        if backFacing.area >= 0.1 {
+            let shown = String(format: "%.1f", Double(backFacing.area))
+            note += " Removed \(shown) m² of ghost surface behind the walls (left by tracking drift)."
+        }
         if voxel > requested {
             note += " The scanned area was too large for \(detail.title) detail, so a coarser grid was used."
         }
@@ -152,7 +171,9 @@ enum FusedMeshBuilder {
                                             priorNormalSign: sign, extractedTriangles: extracted,
                                             afterCleanupTriangles: afterCleanup, finalTriangles: mesh.triangleCount,
                                             depthBlocks: depthBlocks, supportCells: seen.count,
-                                            filledHoles: filled.holes, filledArea: filled.area)
+                                            filledHoles: filled.holes, filledArea: filled.area,
+                                            backFacingTriangles: backFacing.triangles,
+                                            backFacingArea: backFacing.area)
         return Output(mesh: mesh, note: note, stats: stats)
     }
 
@@ -320,17 +341,154 @@ enum FusedMeshBuilder {
             area[root] += 0.5 * simd_length(simd_cross(pb - pa, pc - pa))
         }
 
+        keepFaces(&surface) { area[Int(faceRoot[$0])] >= minComponentArea }
+    }
+
+    /// Removes faces whose free side points away from every camera position and returns how many there
+    /// were and their area (m²). No depth frame can have seen such a face from the front. Fusion makes them
+    /// where frames disagree about where a wall is: the few that saw it farther back (tracking drift) mark
+    /// the space just behind the others' truncation band as free, and the zero crossing there is an
+    /// inside-out sheet a few centimeters behind the wall. Seen from outside the room it stands in front of
+    /// the walls (they are drawn front faces only) like a ghost wall, and no photo can color it. A face goes
+    /// when its own normal or the normal averaged over the surface around it faces away from every camera.
+    /// Call it on the extracted surface, before anything changes its winding.
+    private static func removeBackFacing(_ surface: inout SurfaceNets.Surface, cameras: [SIMD3<Float>])
+        -> (triangles: Int, area: Float) {
+        let faceCount = surface.indices.count / 3
+        let vertexCount = surface.positions.count
+        guard faceCount > 0, !cameras.isEmpty else { return (0, 0) }
+        let positions = surface.positions
+        let normals = surface.normals
+        let indices = surface.indices
+
+        // Each face's normal from its winding (Surface Nets winds faces counter-clockwise seen from the free
+        // side), as long as twice its area: the input of the averaging, so slivers weigh little.
+        var faceNormals = [SIMD3<Float>](repeating: .zero, count: faceCount)
+        for f in 0..<faceCount {
+            let pa = positions[Int(indices[f * 3])]
+            let edge1: SIMD3<Float> = positions[Int(indices[f * 3 + 1])] - pa
+            let edge2: SIMD3<Float> = positions[Int(indices[f * 3 + 2])] - pa
+            faceNormals[f] = simd_cross(edge1, edge2)
+        }
+
+        // Averaged over the surface around: faces → vertices (unit length) → faces, a few rounds.
+        var smoothed = faceNormals
+        var vertexNormals = [SIMD3<Float>](repeating: .zero, count: vertexCount)
+        for _ in 0..<backFacingSmoothing {
+            for v in 0..<vertexCount {
+                vertexNormals[v] = .zero
+            }
+            for f in 0..<faceCount {
+                let value = smoothed[f]
+                vertexNormals[Int(indices[f * 3])] += value
+                vertexNormals[Int(indices[f * 3 + 1])] += value
+                vertexNormals[Int(indices[f * 3 + 2])] += value
+            }
+            for v in 0..<vertexCount {
+                let length = simd_length(vertexNormals[v])
+                vertexNormals[v] = length > 1e-12 ? vertexNormals[v] / length : .zero
+            }
+            for f in 0..<faceCount {
+                let pair: SIMD3<Float> = vertexNormals[Int(indices[f * 3])] + vertexNormals[Int(indices[f * 3 + 1])]
+                smoothed[f] = pair + vertexNormals[Int(indices[f * 3 + 2])]
+            }
+        }
+
+        let extremes = extremeCameras(cameras)
+        let margin = backFacingMargin
+        let minSmoothed = minSmoothedLength
+        let areaNormals = faceNormals
+        let averagedNormals = smoothed
+        /// Whether no camera lies in front of the plane through `center` with unit normal `n`. One of the
+        /// extreme cameras nearly always settles it; all cameras decide when none does.
+        func facesAway(_ n: SIMD3<Float>, _ center: SIMD3<Float>) -> Bool {
+            let level = simd_dot(n, center) + margin
+            if extremes.contains(where: { simd_dot(n, $0) > level }) { return false }
+            return !cameras.contains(where: { simd_dot(n, $0) > level })
+        }
+        let keep = UnsafeMutableBufferPointer<Bool>.allocate(capacity: faceCount)
+        keep.initialize(repeating: true)
+        defer { keep.deallocate() }
+        let chunkSize = 8192
+        DispatchQueue.concurrentPerform(iterations: (faceCount + chunkSize - 1) / chunkSize) { chunk in
+            let first = chunk * chunkSize
+            let last = min(first + chunkSize, faceCount)
+            for f in first..<last {
+                let a = Int(indices[f * 3])
+                let b = Int(indices[f * 3 + 1])
+                let c = Int(indices[f * 3 + 2])
+                let sum: SIMD3<Float> = positions[a] + positions[b]
+                let center: SIMD3<Float> = (sum + positions[c]) / 3
+                // Its own free side: the winding and the vertex normals (the volume's gradient) must agree,
+                // so neither a tilted sliver nor a stray gradient removes a real face.
+                let own = areaNormals[f]
+                let ownLength = simd_length(own)
+                let pair: SIMD3<Float> = normals[a] + normals[b]
+                let gradient: SIMD3<Float> = pair + normals[c]
+                let gradientLength = simd_length(gradient)
+                if ownLength > 1e-12, gradientLength > 1e-6, facesAway(own / ownLength, center),
+                   facesAway(gradient / gradientLength, center) {
+                    keep[f] = false
+                    continue
+                }
+                let averaged = averagedNormals[f]
+                let averagedLength = simd_length(averaged)
+                if averagedLength >= minSmoothed && facesAway(averaged / averagedLength, center) {
+                    keep[f] = false
+                }
+            }
+        }
+        var removed = 0
+        var area: Float = 0
+        for f in 0..<faceCount where !keep[f] {
+            area += 0.5 * simd_length(areaNormals[f])
+            removed += 1
+        }
+        guard removed > 0 else { return (0, 0) }
+        keepFaces(&surface) { keep[$0] }
+        return (removed, area)
+    }
+
+    /// The cameras farthest out in 512 directions spread evenly over the sphere: if any camera lies in
+    /// front of a face's plane, one of these nearly always does.
+    private static func extremeCameras(_ cameras: [SIMD3<Float>]) -> [SIMD3<Float>] {
+        guard !cameras.isEmpty else { return [] }
+        let directions = 512
+        let golden = Float.pi * (3 - Float(5).squareRoot())
+        var chosen = Set<Int>()
+        for i in 0..<directions {
+            let y = 1 - (2 * Float(i) + 1) / Float(directions)
+            let radius = max(0, 1 - y * y).squareRoot()
+            let angle = golden * Float(i)
+            let direction = SIMD3<Float>(radius * cos(angle), y, radius * sin(angle))
+            var best = 0
+            var bestValue = -Float.greatestFiniteMagnitude
+            for k in 0..<cameras.count {
+                let value = simd_dot(direction, cameras[k])
+                if value > bestValue {
+                    bestValue = value
+                    best = k
+                }
+            }
+            chosen.insert(best)
+        }
+        return chosen.sorted().map { cameras[$0] }
+    }
+
+    /// Keeps the faces `keep` says yes to and drops the vertices no face uses anymore.
+    private static func keepFaces(_ surface: inout SurfaceNets.Surface, where keep: (Int) -> Bool) {
+        let indices = surface.indices
+        let faceCount = indices.count / 3
         var kept: [UInt32] = []
         kept.reserveCapacity(indices.count)
-        for f in 0..<faceCount where area[Int(faceRoot[f])] >= minComponentArea {
+        for f in 0..<faceCount where keep(f) {
             kept.append(indices[f * 3])
             kept.append(indices[f * 3 + 1])
             kept.append(indices[f * 3 + 2])
         }
         guard kept.count < indices.count else { return }
 
-        // Drop vertices no face uses anymore.
-        var remap = [Int32](repeating: -1, count: vertexCount)
+        var remap = [Int32](repeating: -1, count: surface.positions.count)
         var positions: [SIMD3<Float>] = []
         var normals: [SIMD3<Float>] = []
         for i in 0..<kept.count {

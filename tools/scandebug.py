@@ -4,7 +4,8 @@
 Needs Python 3.9+ and Pillow. Commands:
 
   info     PACKAGE              build, settings, notes, timings, alignment, fusion, photos, warnings
-  render   PACKAGE [options]    images of the model: dollhouse (iso1-4), plan, walls from inside (wall1-4)
+  render   PACKAGE [options]    images of the model: dollhouse (iso1-4), plan, walls from inside (wall1-4);
+                                --mode back marks inside-out faces (no camera in front of them) in red
   photo    PACKAGE ID [ID ...]  one keyframe: its photo, the model seen from its camera, both blended,
                                 its depth map, and where the texture uses it
   path     PACKAGE              plan with the camera path and where every photo was taken
@@ -49,7 +50,8 @@ CEILING = 3
 MISSING = (255, 0, 255)  # nothing there: holes and background
 NEAR = 0.05
 ARCHIVE_MAGIC = 0x31435352
-MODES = ["texture", "plain", "photo", "surface", "patches", "arkit"]
+MODES = ["texture", "plain", "photo", "surface", "patches", "arkit", "back"]
+BACK_COLOR = (230, 40, 40)  # inside-out faces in render --mode back
 
 for _name, _code in (("f", "f"), ("I", "I"), ("i", "i"), ("H", "H")):
     assert array(_code).itemsize == struct.calcsize(_code), "unexpected C type size"
@@ -695,6 +697,10 @@ def mode_mesh(pkg, mode):
         if scaffold is None:
             return None, "no ARKit mesh (scaffold.bin) in this package"
         return scaffold, lambda cam: shade_surface(scaffold, cam)
+    if mode == "back":
+        if not pkg.depth_frames():
+            return None, "no camera path (depth_frames.json) in this package"
+        return base, lambda cam: shade_back(pkg, base, cam)
     return None, f"unknown mode {mode}"
 
 
@@ -921,6 +927,9 @@ def cmd_info(pkg, args):
                                 "things ARKit missed, like chair legs, can't appear. Reprocess with a newer build.")
             if "filledHoles" in fu:
                 print(f"            {fu['filledHoles']:,} small holes closed ({num(fu.get('filledArea'), 0.0):.2f} m2)")
+            if "backFacingTriangles" in fu:
+                print(f"            {fu['backFacingTriangles']:,} inside-out triangles removed "
+                      f"({num(fu.get('backFacingArea'), 0.0):.2f} m2 of ghost sheets behind the walls)")
             if num(fu["priorNormalSign"], 1) < 0:
                 warnings.append("ARKit's normals pointed away from the cameras (prior was flipped).")
         gains = p.get("gains", [])
@@ -1010,9 +1019,119 @@ def cmd_info(pkg, args):
             warnings.append("More than 5 % of the faces have no photo (gray patches).")
     elif textured is not None:
         warnings.append("The texture has no per-face keyframes (older app version): reprocess for patch views.")
+    base, _ = pkg.models()
+    if base is not None and pkg.depth_frames():
+        for which, what, mesh in (("model", "the model", base), ("arkit", "ARKit's mesh", pkg.scaffold())):
+            if mesh is None:
+                continue
+            faces, area, whole = back_facing(pkg, which)
+            share = area / whole if whole > 0 else 0.0
+            print(f"Inside-out  {area:.2f} m2 ({share:.1%}) of {what} faces away from every camera "
+                  f"({len(faces):,} triangles)")
+            if which == "model" and (area > 0.5 or share > 0.01):
+                warnings.append(f"{area:.1f} m2 of the model faces away from every camera: ghost sheets behind the "
+                                "walls (frames that saw a wall in different places) that stand in front of the walls "
+                                "seen from outside. `render --mode back` shows them; builds after bb2203c remove them.")
     print("Warnings" if warnings else "Warnings  none")
     for w in warnings:
         print(f"  ! {w}")
+
+
+# --------------------------------------------------------------------------------------------------
+# Inside-out faces: the free side points away from every camera, as in the app's
+# FusedMeshBuilder.removeBackFacing (its own-normal test: the face's normal and its vertex normals both face
+# away; the app also tests normals averaged over the surface around, which catches the sheets' ridges). No
+# depth frame saw them from the front; fusion makes them where frames saw a wall in different places (an
+# inside-out sheet a few cm behind the wall).
+
+BACK_MARGIN = 0.02  # a camera must lie at least this far in front of a face's plane (m)
+
+
+def camera_positions(pkg):
+    return [(f["transform"][12], f["transform"][13], f["transform"][14]) for f in pkg.depth_frames()]
+
+
+def extreme_cameras(cameras, directions=512):
+    """The cameras farthest out in `directions` directions spread evenly over the sphere."""
+    golden = math.pi * (3 - math.sqrt(5))
+    chosen = set()
+    for i in range(directions):
+        y = 1 - (2 * i + 1) / directions
+        r = math.sqrt(max(0.0, 1 - y * y))
+        dx, dz = r * math.cos(golden * i), r * math.sin(golden * i)
+        chosen.add(max(range(len(cameras)),
+                       key=lambda k: dx * cameras[k][0] + y * cameras[k][1] + dz * cameras[k][2]))
+    return [cameras[k] for k in sorted(chosen)]
+
+
+def back_facing_chunk(job):
+    """Faces start..end-1 of the model or ARKit's mesh: [(face, area)] of the inside-out ones and the area of
+    all of them (worker process)."""
+    path, which, start, end, extremes, cameras = job
+    pkg = worker_package(path)
+    mesh = pkg.models()[0] if which == "model" else pkg.scaffold()
+    pos, nor, idx = mesh.positions, mesh.normals, mesh.indices
+    found = []
+    whole = 0.0
+    for f in range(start, end):
+        a, b, c = 3 * idx[3 * f], 3 * idx[3 * f + 1], 3 * idx[3 * f + 2]
+        ux, uy, uz = pos[b] - pos[a], pos[b + 1] - pos[a + 1], pos[b + 2] - pos[a + 2]
+        vx, vy, vz = pos[c] - pos[a], pos[c + 1] - pos[a + 1], pos[c + 2] - pos[a + 2]
+        area = 0.5 * math.sqrt((uy * vz - uz * vy) ** 2 + (uz * vx - ux * vz) ** 2 + (ux * vy - uy * vx) ** 2)
+        whole += area
+        sx, sy, sz = nor[a] + nor[b] + nor[c], nor[a + 1] + nor[b + 1] + nor[c + 1], nor[a + 2] + nor[b + 2] + nor[c + 2]
+        gx, gy, gz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        if gx * sx + gy * sy + gz * sz < 0:  # the final mesh may be wound the other way (matchWinding)
+            gx, gy, gz = -gx, -gy, -gz
+        centre = ((pos[a] + pos[b] + pos[c]) / 3, (pos[a + 1] + pos[b + 1] + pos[c + 1]) / 3,
+                  (pos[a + 2] + pos[b + 2] + pos[c + 2]) / 3)
+        if faces_away((gx, gy, gz), centre, extremes, cameras) and faces_away((sx, sy, sz), centre, extremes, cameras):
+            found.append((f, area))
+    return found, whole
+
+
+def faces_away(n, centre, extremes, cameras):
+    """Whether no camera lies BACK_MARGIN or more in front of the plane through `centre` with normal `n`."""
+    length = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+    if length < 1e-12:
+        return False
+    nx, ny, nz = n[0] / length, n[1] / length, n[2] / length
+    level = nx * centre[0] + ny * centre[1] + nz * centre[2] + BACK_MARGIN
+    if any(nx * k[0] + ny * k[1] + nz * k[2] > level for k in extremes):
+        return False
+    return not any(nx * k[0] + ny * k[1] + nz * k[2] > level for k in cameras)
+
+
+def back_facing(pkg, which="model"):
+    """(set of face indices, their area m2, area of the whole mesh m2): the faces of the model ("model") or
+    ARKit's mesh ("arkit") that face away from every depth-frame camera."""
+    key = f"back_{which}"
+    if key not in pkg.cache:
+        mesh = pkg.models()[0] if which == "model" else pkg.scaffold()
+        cameras = camera_positions(pkg)
+        faces, area, whole = set(), 0.0, 0.0
+        if mesh is not None and cameras and mesh.face_count:
+            extremes = extreme_cameras(cameras)
+            step = max(20000, mesh.face_count // (2 * (os.cpu_count() or 1)) + 1)
+            jobs = [(pkg.path, which, s, min(s + step, mesh.face_count), extremes, cameras)
+                    for s in range(0, mesh.face_count, step)]
+            for found, total in run_jobs(back_facing_chunk, jobs):
+                whole += total
+                for f, a in found:
+                    faces.add(f)
+                    area += a
+        pkg.cache[key] = (faces, area, whole)
+    return pkg.cache[key]
+
+
+def shade_back(pkg, mesh, cam):
+    """Plain shading with the inside-out faces in red."""
+    plain = shade_plain(mesh, cam)
+    faces = back_facing(pkg, "model")[0]
+
+    def shade(f):
+        return BACK_COLOR if f in faces else plain(f)
+    return shade
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1673,11 +1792,13 @@ def archive_bytes(base, textured):
 
 
 HOLE = (1.25, 1.75, 1.0, 1.5)  # the self-test model's hole in wall 0: u and v ranges (m)
+GHOST = (0.06, 0.6, 0.5, 1.0, 0.8)  # its inside-out sheet: behind wall 3 by, bottom, start z (runs to -z), length, height
 
 
-def synthetic_room(step=0.05, hole=False, table=True):
+def synthetic_room(step=0.05, hole=False, table=True, ghost=False):
     """A 3 x 4 x 2.5 m room turned by 20 degrees, with a table; every surface has its own atlas tile.
-    `hole` cuts a 0.5 x 0.5 m hole into wall 0 (HOLE); `table=False` leaves the table out."""
+    `hole` cuts a 0.5 x 0.5 m hole into wall 0 (HOLE); `table=False` leaves the table out; `ghost` adds an
+    inside-out sheet (GHOST) 6 cm behind wall 3, facing away from the room, as fusion makes from drift."""
     yaw = math.radians(20)
     ca, sa = math.cos(yaw), math.sin(yaw)
 
@@ -1700,6 +1821,9 @@ def synthetic_room(step=0.05, hole=False, table=True):
     ]
     if not table:
         quads = quads[:6]
+    if ghost:
+        quads.append(((W / 2 + GHOST[0], GHOST[1], GHOST[2]), (0, 0, -1), (0, 1, 0), GHOST[3], GHOST[4],
+                      (1, 0, 0), 1, -1))
     atlas_size = 1024
     tiles = 3
     tile = atlas_size // tiles
@@ -1763,7 +1887,7 @@ def cmd_selftest(args):
     folder = os.path.join(OUT_ROOT, "_selftest")
     os.makedirs(folder, exist_ok=True)
     # The model has a hole in wall 0 and lacks the table; ARKit's mesh and the depth maps have both.
-    mesh, textured, atlas, world, rot = synthetic_room(step=args.step, hole=True, table=False)
+    mesh, textured, atlas, world, rot = synthetic_room(step=args.step, hole=True, table=False, ghost=True)
     full, _, _, _, _ = synthetic_room(step=args.step)
     print(f"synthetic room: {mesh.vertex_count:,} vertices, {mesh.face_count:,} triangles")
     files = {}
@@ -1865,6 +1989,18 @@ def cmd_selftest(args):
     assert abs(((room.yaw_degrees - 20 + 45) % 90) - 45) < 1.0, f"room yaw {room.yaw_degrees:.1f}"
     assert abs(room.size1 * room.size2 - 12.0) < 0.6, f"room size {room.size1:.2f} x {room.size2:.2f}"
     cmd_info(pkg, args)
+    # Inside-out: the sheet behind wall 3 faces away from every camera, nothing else does.
+    faces, area, _ = back_facing(pkg, "model")
+    assert abs(area - GHOST[3] * GHOST[4]) < 0.05, f"inside-out area {area:.2f} m2"
+    centre = [0.0, 0.0, 0.0]
+    for f in faces:
+        for corner in range(3):
+            v = base.indices[3 * f + corner]
+            for axis in range(3):
+                centre[axis] += base.positions[3 * v + axis] / (3 * len(faces))
+    ghost_centre = world(1.5 + GHOST[0], GHOST[1] + GHOST[4] / 2, GHOST[2] - GHOST[3] / 2)
+    assert length(sub(tuple(centre), ghost_centre)) < 0.1, f"inside-out faces at {centre}, sheet at {ghost_centre}"
+    assert back_facing(pkg, "arkit")[1] < 0.01, "ARKit's mesh has no inside-out faces"
     images = cmd_render(pkg, argparse.Namespace(size=args.size, views="all", mode=",".join(MODES)))
     images += cmd_photo(pkg, argparse.Namespace(ids=[0, 3]))
     images += cmd_path(pkg, argparse.Namespace(size=args.size))

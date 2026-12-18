@@ -49,6 +49,10 @@ struct ProcessingReport: Codable, Sendable {
         /// Holes closed after extraction and their total area (m²).
         var filledHoles: Int? = nil
         var filledArea: Float? = nil
+        /// Inside-out faces removed after extraction (no camera in front of them: ghost sheets behind the
+        /// walls) and their area (m²).
+        var backFacingTriangles: Int? = nil
+        var backFacingArea: Float? = nil
     }
 
     /// A photo's exposure and white-balance gain (multiplies its sRGB colors).
