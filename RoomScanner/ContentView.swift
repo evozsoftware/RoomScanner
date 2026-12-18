@@ -51,7 +51,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
             return [
                 "Stand in the room and tap Start. Nothing is recorded before that.",
                 "Walk slowly along the walls in one pass. Point the phone at walls, floor, ceiling, and furniture "
-                    + "from 0.5–3 m away.",
+                    + "from 0.5–3 m away, and tilt it up to reach the tops of the walls.",
                 "The colored overlay shows what is captured. Fill the gaps without sweeping over finished areas "
                     + "again, then tap Finish.",
             ]
@@ -184,6 +184,12 @@ struct ScanView: View {
             Label("\(scanner.triangleCount.formatted()) triangles", systemImage: "cube")
             Label("\(scanner.keyframeCount) photos (\(scanner.photoSource))", systemImage: "camera")
             Label("\(scanner.depthFrameCount) depth frames", systemImage: "square.3.layers.3d.down.right")
+            if let hint = scanner.coverageHint {
+                Label(hint.text, systemImage: hint.systemImage)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 230, alignment: .leading)
+            }
             if let error = scanner.errorMessage {
                 Text(error)
                     .foregroundStyle(.red)

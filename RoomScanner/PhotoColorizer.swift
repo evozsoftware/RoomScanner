@@ -15,10 +15,11 @@ struct PhotoColorResult: Sendable {
 /// inside the image, in front of the camera, facing it, and agreeing with the LiDAR depth (not occluded).
 /// Pass 2 decodes each keyframe once, downsampled, and samples the vertices that chose it.
 /// Pass 3 evens out exposure between photos (gains solved from vertices seen in several of them),
-/// blends the samples weighted by facing / distance × sharpness, and fills vertices no photo saw
-/// from their neighbors.
+/// drops samples that disagree with the others (`PhotoConsistency`: something in front of the surface
+/// that LiDAR missed), blends the rest weighted by facing / distance × sharpness, and fills vertices no
+/// photo saw from their neighbors.
 enum PhotoColorizer {
-    static let viewsPerVertex = 3
+    static let viewsPerVertex = 4
     static let thumbnailSize = 640
     /// Minimum cosine between the vertex normal and the direction to the camera.
     static let minFacing: Float = 0.25
@@ -132,22 +133,41 @@ enum PhotoColorizer {
         var colors = [SIMD3<Float>](repeating: gapColor, count: vertexCount)
         var known = [Bool](repeating: false, count: vertexCount)
         var coloredCount = 0
+        var samples = [SIMD3<Float>](repeating: .zero, count: viewsPerVertex)
+        var sampleWeights = [Float](repeating: 0, count: viewsPerVertex)
+        var scratch = [Float](repeating: 0, count: viewsPerVertex)
         for v in 0..<vertexCount {
-            var sum = SIMD3<Float>.zero
-            var total: Float = 0
+            // The vertex's samples, best view first, exposure-corrected.
+            var n = 0
             for j in 0..<viewsPerVertex {
                 let s = v * viewsPerVertex + j
                 let w = slotWeight[s]
-                if slotView[s] >= 0, w > 0 {
-                    sum += simd_min(slotColor[s] * gains[Int(slotView[s])], white) * w
-                    total += w
+                guard slotView[s] >= 0, w > 0 else { continue }
+                samples[n] = simd_min(slotColor[s] * gains[Int(slotView[s])], white)
+                sampleWeights[n] = w
+                n += 1
+            }
+            guard n > 0 else { continue }
+            if n == 2 {
+                // Two photos that clearly disagree: a blend would match neither, so keep the better one.
+                if PhotoConsistency.disagree(samples[0], samples[1]) {
+                    sampleWeights[1] = 0
+                }
+            } else {
+                PhotoConsistency.forEachOutlier(in: samples, count: n, scratch: &scratch) { i in
+                    sampleWeights[i] = 0
                 }
             }
-            if total > 0 {
-                colors[v] = sum / total
-                known[v] = true
-                coloredCount += 1
+            var sum = SIMD3<Float>.zero
+            var total: Float = 0
+            for i in 0..<n where sampleWeights[i] > 0 {
+                sum += samples[i] * sampleWeights[i]
+                total += sampleWeights[i]
             }
+            guard total > 0 else { continue }
+            colors[v] = sum / total
+            known[v] = true
+            coloredCount += 1
         }
         guard coloredCount > 0 else { return nil }
 
@@ -156,52 +176,43 @@ enum PhotoColorizer {
         return PhotoColorResult(colors: colors, gains: gains)
     }
 
-    /// Keeps the best `viewsPerVertex` keyframes for one vertex, scored by facing / distance × sharpness.
+    /// Keeps the best `viewsPerVertex` keyframes for one vertex in its slots (best first), scored by
+    /// facing / distance × sharpness; views weaker than `minRelativeWeight` of the best are left out.
     @inline(__always)
     private static func selectViews(vertex v: Int, position p: SIMD3<Float>, normal n: SIMD3<Float>,
                                     candidates: [Int], views: KeyframeSet, sharpness: [Float],
                                     slotView: UnsafeMutableBufferPointer<Int32>,
                                     slotWeight: UnsafeMutableBufferPointer<Float>,
                                     slotPixel: UnsafeMutableBufferPointer<SIMD2<Float>>) {
-        var w0: Float = 0, w1: Float = 0, w2: Float = 0
-        var k0: Int32 = -1, k1: Int32 = -1, k2: Int32 = -1
-        var q0 = SIMD2<Float>.zero, q1 = SIMD2<Float>.zero, q2 = SIMD2<Float>.zero
-
+        let base = v * viewsPerVertex
+        let last = base + viewsPerVertex - 1
         for k in candidates {
             let toCamera = views.cameras[k].position - p
             let distance = simd_length(toCamera)
             if distance < 0.05 { continue }
             let facing = simd_dot(n, toCamera) / distance
             if facing < minFacing { continue }
-            guard let q = views.visiblePixel(p, view: k, margin: 2) else { continue }
             let w = facing / distance * sharpness[k]
-            let pixel = SIMD2<Float>(q.x, q.y)
-            if w > w0 {
-                w2 = w1; k2 = k1; q2 = q1
-                w1 = w0; k1 = k0; q1 = q0
-                w0 = w; k0 = Int32(k); q0 = pixel
-            } else if w > w1 {
-                w2 = w1; k2 = k1; q2 = q1
-                w1 = w; k1 = Int32(k); q1 = pixel
-            } else if w > w2 {
-                w2 = w; k2 = Int32(k); q2 = pixel
+            // Cheap check first: skip the depth test for views that can't make the list.
+            if slotView[last] >= 0 && w <= slotWeight[last] { continue }
+            guard let q = views.visiblePixel(p, view: k, margin: 2) else { continue }
+            var pos = last
+            while pos > base && (slotView[pos - 1] < 0 || slotWeight[pos - 1] < w) {
+                slotView[pos] = slotView[pos - 1]
+                slotWeight[pos] = slotWeight[pos - 1]
+                slotPixel[pos] = slotPixel[pos - 1]
+                pos -= 1
             }
+            slotView[pos] = Int32(k)
+            slotWeight[pos] = w
+            slotPixel[pos] = SIMD2<Float>(q.x, q.y)
         }
 
-        guard k0 >= 0 else { return }
-        let base = v * viewsPerVertex
-        slotView[base] = k0
-        slotWeight[base] = w0
-        slotPixel[base] = q0
-        if k1 >= 0, w1 >= w0 * minRelativeWeight {
-            slotView[base + 1] = k1
-            slotWeight[base + 1] = w1
-            slotPixel[base + 1] = q1
-        }
-        if k2 >= 0, w2 >= w0 * minRelativeWeight {
-            slotView[base + 2] = k2
-            slotWeight[base + 2] = w2
-            slotPixel[base + 2] = q2
+        guard slotView[base] >= 0 else { return }
+        let cutoff = slotWeight[base] * minRelativeWeight
+        for s in (base + 1)...last where slotView[s] >= 0 && slotWeight[s] < cutoff {
+            slotView[s] = -1
+            slotWeight[s] = 0
         }
     }
 

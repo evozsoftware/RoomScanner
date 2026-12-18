@@ -20,6 +20,9 @@ struct ExposureGainSolver {
     static let maxValue: Float = 0.96
     static let minGain: Float = 0.6
     static let maxGain: Float = 1.66
+    /// Pairs that differ by more than this (log ratio, about 2.7×) in a channel show different things,
+    /// e.g. an object in front of the surface in one photo, not the same surface at another exposure.
+    static let maxLogDifference: Float = 1.0
 
     init(keyframeCount: Int) {
         self.keyframeCount = keyframeCount
@@ -37,8 +40,11 @@ struct ExposureGainSolver {
             let u = ci[channel]
             let v = cj[channel]
             guard u >= Self.minValue, u <= Self.maxValue, v >= Self.minValue, v <= Self.maxValue else { continue }
+            let logDifference = log(v) - log(u) // x_i − x_j
+            // One channel far off means the whole pair is not the same surface: skip it.
+            if abs(logDifference) > Self.maxLogDifference { return }
             weight[channel] = 1
-            difference[channel] = log(v) - log(u) // x_i − x_j
+            difference[channel] = logDifference
         }
         guard weight != SIMD3<Float>(repeating: 0) else { return }
         let key = i * keyframeCount + j

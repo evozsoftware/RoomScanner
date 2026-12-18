@@ -7,8 +7,9 @@ import simd
 ///
 /// 1. Vertices at the same position are welded (ARKit's mesh chunks don't share vertices), so
 ///    neighboring triangles in different chunks count as neighbors.
-/// 2. `TextureViewSelection` picks one keyframe per triangle: a good view that the neighbors use too,
-///    with tiny patches merged into their surroundings.
+/// 2. `TextureViewSelection` picks one keyframe per triangle: a good view that agrees with the other
+///    photos of the triangle and that the neighbors use too, with seams where the photos match and tiny
+///    patches merged into their surroundings.
 /// 3. Charts are connected triangles with the same keyframe; their UVs are the triangles' projected
 ///    pixel positions in that photo.
 /// 4. The chart boxes are shelf-packed with gutters into one square atlas, at a global scale found by
@@ -62,7 +63,8 @@ enum TextureAtlasBuilder {
 
         // 1–2. Welded neighbors, then one keyframe per face.
         let adjacency = WeldedAdjacency(positions: positions, indices: indices, tolerance: weldTolerance)
-        let labels = TextureViewSelection.select(mesh, views: views, adjacency: adjacency) { value in
+        let labels = TextureViewSelection.select(mesh, views: views, adjacency: adjacency, gains: gains,
+                                                 vertexColors: vertexColors) { value in
             progress(value * 0.45)
         }
 

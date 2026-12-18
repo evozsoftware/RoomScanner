@@ -1,9 +1,9 @@
 import Foundation
 import simd
 
-/// The high-detail mesh: fuses the depth-frame stream into a TSDF volume around ARKit's mesh, extracts
-/// the surface, removes small floating pieces, simplifies flat areas, and copies ARKit's surface types
-/// (wall, floor, …) onto it.
+/// The high-detail mesh: seeds a TSDF volume around ARKit's mesh with that mesh, fuses the depth-frame
+/// stream into it, extracts the surface, removes small floating pieces, simplifies flat areas, and
+/// copies ARKit's surface types (wall, floor, …) onto it.
 enum FusedMeshBuilder {
     struct Output {
         let mesh: CapturedMesh
@@ -13,12 +13,15 @@ enum FusedMeshBuilder {
 
     /// Blocks are capped at about 100 MB of voxels; a larger area falls back to a coarser voxel size.
     static let maxBlocks = 48_000
-    /// Depth beyond this distance is not fused at all.
-    static let maxDepth: Float = 3.5
+    /// Depth beyond this distance is not fused at all (the LiDAR's range); farther depth counts less.
+    static let maxDepth: Float = 5.0
     /// Surfaces need at least this much observation weight (1/16 units of one close, confident view).
     static let minWeight: Float = 6
+    /// Weight of ARKit's mesh in the volume: enough on its own to keep a surface the depth frames barely
+    /// saw, while a single close, confident depth frame (16) already outweighs it.
+    static let priorWeight: Float = 6
     /// Pieces of the surface smaller than this (m²) are removed as noise.
-    static let minComponentArea: Float = 0.02
+    static let minComponentArea: Float = 0.01
     static let framesPerBatch = 24
 
     static func build(scaffold: CapturedMesh, frames: DepthFrameFile, corrections: [simd_float4x4]?,
@@ -39,6 +42,13 @@ enum FusedMeshBuilder {
             if volume != nil { break }
         }
         guard let volume else { return nil }
+
+        // ARKit's mesh first, as a weak observation, so its surface survives where depth is thin.
+        let cameras = stride(from: 0, to: frames.count, by: max(1, frames.count / 300)).compactMap {
+            frames.position($0)
+        }
+        volume.addPrior(from: scaffold, normalSign: normalSign(of: scaffold, cameras: cameras), weight: priorWeight)
+        progress(0.05)
 
         // Integrate in batches: decode a batch in parallel, then fuse it into all blocks in parallel.
         let frameCount = frames.count
@@ -63,7 +73,7 @@ enum FusedMeshBuilder {
             decoded.deallocate()
             volume.integrate(batch, fullWeightDepth: detail.fullWeightDepth, maxDepth: maxDepth)
             start = end
-            progress(0.6 * Double(end) / Double(frameCount))
+            progress(0.05 + 0.55 * Double(end) / Double(frameCount))
         }
 
         var surface = SurfaceNets.extract(volume, minWeight: minWeight) { fraction in
@@ -98,12 +108,43 @@ enum FusedMeshBuilder {
         progress(1)
 
         let size = voxel < 0.015 ? "1 cm" : (voxel < 0.025 ? "2 cm" : "3 cm")
-        var note = "Detailed mesh from \(frameCount) depth frames at \(size): \(mesh.triangleCount.formatted()) "
-            + "triangles (\(extracted.formatted()) before simplifying)."
+        var note = "Detailed mesh from \(frameCount) depth frames at \(size), with ARKit's mesh filling what they "
+            + "barely saw: \(mesh.triangleCount.formatted()) triangles (\(extracted.formatted()) before simplifying)."
         if voxel > requested {
             note += " The scanned area was too large for \(detail.title) detail, so a coarser grid was used."
         }
         return Output(mesh: mesh, note: note)
+    }
+
+    /// +1 when the mesh's vertex normals point into free space, −1 otherwise: for sampled vertices, does
+    /// the normal point toward the nearest camera position? (The cameras moved through the free space.)
+    private static func normalSign(of mesh: CapturedMesh, cameras: [SIMD3<Float>]) -> Float {
+        let vertexCount = mesh.vertexCount
+        guard !cameras.isEmpty, vertexCount > 0, mesh.normals.count == vertexCount else { return 1 }
+        let step = max(1, vertexCount / 2000)
+        var agree = 0
+        var disagree = 0
+        var v = 0
+        while v < vertexCount {
+            let p = mesh.vertices[v]
+            var nearest = cameras[0]
+            var closest = Float.greatestFiniteMagnitude
+            for camera in cameras {
+                let d = simd_distance_squared(camera, p)
+                if d < closest {
+                    closest = d
+                    nearest = camera
+                }
+            }
+            let dot = simd_dot(mesh.normals[v], nearest - p)
+            if dot > 0 {
+                agree += 1
+            } else if dot < 0 {
+                disagree += 1
+            }
+            v += step
+        }
+        return agree >= disagree ? 1 : -1
     }
 
     // MARK: - Cleanup

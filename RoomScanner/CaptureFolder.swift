@@ -161,4 +161,14 @@ struct DepthFrameFile: Sendable {
         guard i >= 0, i < offsets.count else { return nil }
         return DepthMap.decode(data, at: offsets[i])
     }
+
+    /// The camera position of frame i, read from its record header without decoding the depth
+    /// (magic, width, height and timestamp take 16 bytes; the translation is floats 12–14 of the
+    /// column-major transform).
+    func position(_ i: Int) -> SIMD3<Float>? {
+        guard i >= 0, i < offsets.count else { return nil }
+        var reader = BinaryReader(data: data, offset: offsets[i] + 16 + 12 * 4)
+        guard let x = reader.f32(), let y = reader.f32(), let z = reader.f32() else { return nil }
+        return SIMD3<Float>(x, y, z)
+    }
 }

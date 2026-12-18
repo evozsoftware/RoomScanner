@@ -21,6 +21,14 @@ struct HelpView: View {
                     HelpRow("arrow.triangle.turn.up.right.circle", "One pass",
                             "Cover each area once and keep moving. Sweeping over finished areas again adds little "
                             + "and can leave double edges where tracking drifted.")
+                    HelpRow("arrow.up.and.down.circle", "Coverage hint",
+                            "After about 15 seconds the status card says when the ceiling or the floor is still "
+                            + "missing. Tilt the phone that way until the hint goes away: the tops of the walls are "
+                            + "only captured when the phone points up at them, which matters in tall rooms.")
+                    HelpRow("exclamationmark.triangle", "Hard to scan",
+                            "LiDAR sees little of black, shiny, or see-through things (dark chairs, chrome legs, "
+                            + "mirrors, glass, blinds against a bright window) and nothing thinner than about 2 cm. "
+                            + "Scan them slowly from 0.5–1 m, or use Object mode for a single object such as a chair.")
                     HelpRow("camera", "Photos",
                             "While you scan, the app keeps the sharpest photos automatically: up to 200 12 MP stills "
                             + "or 300 video frames. They color and texture the model at Finish.")
@@ -41,7 +49,8 @@ struct HelpView: View {
                             "Keeps the color balance fixed from Start to Finish so the photos match each other.")
                     HelpRow("cube.transparent", "Mesh detail",
                             "Standard uses ARKit's smooth live mesh. High rebuilds the shape from the depth frames at "
-                            + "2 cm, Fine at 1 cm (mostly from depth up to 1 m away; a large room is built at 2 cm). Higher "
+                            + "2 cm, Fine at 1 cm (mostly from depth up to 1 m away; a large room is built at 2 cm). Where "
+                            + "the depth frames saw too little (far ceilings, dark objects), ARKit's mesh fills in. Higher "
                             + "detail takes longer at Finish.")
                     HelpRow("scope", "Align photos and depth",
                             "Before texturing, every photo and depth frame is matched to the mesh to undo small "
@@ -53,10 +62,13 @@ struct HelpView: View {
 
                 Section("Viewing the result") {
                     HelpRow("photo", "Texture",
-                            "The sharpest look: every surface shows the best photo of it. Exports as a textured GLB, "
-                            + "an OBJ + JPG zip, or USDZ.")
+                            "The sharpest look: every surface shows the best photo of it. Photos that disagree with the "
+                            + "others about a spot (something in front that LiDAR missed, a reflection) are skipped "
+                            + "there, and seams between photos go where they match. Exports as a textured GLB, an "
+                            + "OBJ + JPG zip, or USDZ.")
                     HelpRow("paintpalette", "Photo",
-                            "One color per vertex, blended from the photos. Softer, but works in every format.")
+                            "One color per vertex, blended from the photos that agree. Softer, but works in every "
+                            + "format.")
                     HelpRow("square.stack.3d.up", "Surfaces",
                             "Colors by what ARKit recognized: wall, floor, ceiling, table, seat, window, door.")
                     HelpRow("circle.lefthalf.filled", "Plain",

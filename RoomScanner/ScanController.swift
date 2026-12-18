@@ -14,6 +14,26 @@ enum ScanPhase: Equatable {
     case paused
 }
 
+/// What the scan still lacks, shown on the status card while scanning.
+enum CoverageHint: Equatable {
+    case tiltUp
+    case tiltDown
+
+    var text: String {
+        switch self {
+        case .tiltUp: return "Tilt the phone up: the tops of the walls and the ceiling aren't captured yet."
+        case .tiltDown: return "Tilt the phone down: the floor isn't captured yet."
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .tiltUp: return "arrow.up.circle"
+        case .tiltDown: return "arrow.down.circle"
+        }
+    }
+}
+
 /// Owns the AR session for the scan screen, tracks the live mesh anchors, picks camera keyframes
 /// (12 MP stills or video frames) and records the depth-frame stream into the scan's capture folder.
 @MainActor
@@ -30,6 +50,8 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     /// Shown in the processing overlay while Finish runs.
     @Published private(set) var processingMessage = "Building mesh…"
     @Published private(set) var processingFraction: Double?
+    /// Set when the ceiling or the floor is still missing after a while of scanning.
+    @Published private(set) var coverageHint: CoverageHint?
 
     @Published var showWireframe = true {
         didSet { applyViewOptions() }
@@ -65,6 +87,23 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     private var whiteBalanceGains: AVCaptureDevice.WhiteBalanceGains?
     /// Bumped for every new capture, so a late 12 MP result of an old scan is dropped.
     private var captureGeneration = 0
+
+    // Coverage hint.
+    /// Seconds of scanning with normal tracking.
+    private var scanTime: TimeInterval = 0
+    /// Steepest the camera has looked up and down so far (sine of the angle to the horizon).
+    private var highestLook: Float = -1
+    private var lowestLook: Float = 1
+    /// Ceiling and floor faces in ARKit's mesh; nil until counted, or when the mesh has no surface types.
+    private var ceilingFaces: Int?
+    private var floorFaces = 0
+    /// The hint waits this long after Start, so it doesn't nag before the user got going.
+    static let coverageHintDelay: TimeInterval = 15
+    /// Fewer faces than this (about half a square meter) count as not captured.
+    static let minCoverageFaces = 150
+    /// Having looked up or down this steeply (sine of 45°) ends the hint even when ARKit found no ceiling
+    /// or floor there, e.g. a ceiling out of the LiDAR's reach.
+    static let steepLook: Float = 0.7
 
     private struct CameraPose {
         let time: TimeInterval
@@ -161,6 +200,12 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         lastDepthFrame = nil
         keyframeCount = 0
         depthFrameCount = 0
+        scanTime = 0
+        highestLook = -1
+        lowestLook = 1
+        ceilingFaces = nil
+        floorFaces = 0
+        coverageHint = nil
         statsDirty = true
         refreshStats()
 
@@ -287,10 +332,59 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         if photos != keyframeCount { keyframeCount = photos }
         let depthFrames = depthRecorder.count
         if depthFrames != depthFrameCount { depthFrameCount = depthFrames }
-        guard statsDirty else { return }
-        statsDirty = false
-        chunkCount = meshAnchors.count
-        triangleCount = meshAnchors.values.reduce(0) { $0 + $1.geometry.faces.count }
+        if statsDirty {
+            statsDirty = false
+            chunkCount = meshAnchors.count
+            triangleCount = meshAnchors.values.reduce(0) { $0 + $1.geometry.faces.count }
+            if phase == .scanning && scanTime >= Self.coverageHintDelay {
+                countCoverage()
+            }
+        }
+        updateCoverageHint()
+    }
+
+    // MARK: - Coverage hint
+
+    /// Counts the ceiling and floor faces in ARKit's mesh (its surface types).
+    private func countCoverage() {
+        let ceilingValue = UInt8(SurfaceType.ceiling.rawValue)
+        let floorValue = UInt8(SurfaceType.floor.rawValue)
+        var ceiling = 0
+        var floor = 0
+        var classified = false
+        for anchor in meshAnchors.values {
+            guard let source = anchor.geometry.classification else { continue }
+            classified = true
+            let pointer = UnsafeRawPointer(source.buffer.contents())
+            let offset = source.offset
+            let stride = source.stride
+            for f in 0..<source.count {
+                let value = pointer.load(fromByteOffset: offset + stride * f, as: UInt8.self)
+                if value == ceilingValue {
+                    ceiling += 1
+                } else if value == floorValue {
+                    floor += 1
+                }
+            }
+        }
+        ceilingFaces = classified ? ceiling : nil
+        floorFaces = floor
+    }
+
+    /// Ceiling first (the tops of the walls come with it), then floor; nothing while paused, in the first
+    /// seconds, or after the user has looked steeply that way.
+    private func updateCoverageHint() {
+        var hint: CoverageHint?
+        if phase == .scanning, scanTime >= Self.coverageHintDelay, let ceilingFaces {
+            if ceilingFaces < Self.minCoverageFaces && highestLook < Self.steepLook {
+                hint = .tiltUp
+            } else if floorFaces < Self.minCoverageFaces && lowestLook > -Self.steepLook {
+                hint = .tiltDown
+            }
+        }
+        if hint != coverageHint {
+            coverageHint = hint
+        }
     }
 
     // MARK: - Keyframes and depth frames
@@ -303,6 +397,14 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         let previous = previousFrame
         previousFrame = pose
         guard phase == .scanning, case .normal = camera.trackingState else { return }
+
+        // For the coverage hint: scanning time and how steeply the phone has looked up and down.
+        if let previous {
+            scanTime += min(max(pose.time - previous.time, 0), 0.25)
+        }
+        let look = pose.forward.y
+        if look > highestLook { highestLook = look }
+        if look < lowestLook { lowestLook = look }
 
         recordDepthFrameIfDue(frame, pose: pose)
 

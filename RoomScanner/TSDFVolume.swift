@@ -97,6 +97,161 @@ final class TSDFVolume: @unchecked Sendable {
         count * voxelsPerBlock * 4
     }
 
+    // MARK: - Prior from ARKit's mesh
+
+    /// Seeds the volume with ARKit's mesh as one weak observation: every voxel within the truncation band
+    /// of a mesh triangle whose foot point lies on that triangle (give or take one voxel) gets its signed
+    /// distance to the triangle's plane at `weight`; the nearest triangle wins. Depth frames fused
+    /// afterwards outweigh it wherever they saw the surface. Where they barely did (far walls and
+    /// ceilings, dark or shiny things), the fused mesh keeps ARKit's surface instead of a hole.
+    /// `normalSign` is +1 when the mesh's vertex normals point into free space, −1 when they point the
+    /// other way. Call it on a fresh volume, before `integrate`.
+    func addPrior(from mesh: CapturedMesh, normalSign: Float, weight: Float) {
+        let faceCount = mesh.triangleCount
+        let blockCount = blocks.count
+        guard faceCount > 0, blockCount > 0, weight > 0 else { return }
+        let positions = mesh.vertices
+        let normals = mesh.normals
+        let indices = mesh.indices
+        let vertexCount = positions.count
+        guard normals.count == vertexCount else { return }
+        let blockSize = self.blockSize
+        let inverseBlock = 1 / blockSize
+        let reach = SIMD3<Float>(repeating: truncation + voxelSize)
+
+        /// Range of block coordinates the face's expanded bounding box touches; nil for broken faces.
+        func blockRange(ofFace f: Int) -> (lo: SIMD3<Int32>, hi: SIMD3<Int32>)? {
+            let ia = Int(indices[f * 3])
+            let ib = Int(indices[f * 3 + 1])
+            let ic = Int(indices[f * 3 + 2])
+            guard ia < vertexCount, ib < vertexCount, ic < vertexCount else { return nil }
+            let pa = positions[ia]
+            let pb = positions[ib]
+            let pc = positions[ic]
+            let lo = simd_min(simd_min(pa, pb), pc) - reach
+            let hi = simd_max(simd_max(pa, pb), pc) + reach
+            guard lo.x.isFinite, lo.y.isFinite, lo.z.isFinite, hi.x.isFinite, hi.y.isFinite, hi.z.isFinite
+            else { return nil }
+            let first = TSDFVolume.cell(lo, inverseBlock)
+            let last = TSDFVolume.cell(hi, inverseBlock)
+            // ARKit's triangles are a few centimeters; anything spanning many blocks is broken data.
+            let span = last &- first
+            guard span.x <= 8, span.y <= 8, span.z <= 8 else { return nil }
+            return (first, last)
+        }
+
+        // Bin the faces by block: count, prefix sum, fill.
+        var starts = [Int32](repeating: 0, count: blockCount + 1)
+        for f in 0..<faceCount {
+            guard let range = blockRange(ofFace: f) else { continue }
+            for z in range.lo.z...range.hi.z {
+                for y in range.lo.y...range.hi.y {
+                    for x in range.lo.x...range.hi.x {
+                        if let b = blockIndex[TSDFVolume.key(SIMD3<Int32>(x, y, z))] {
+                            starts[Int(b) + 1] += 1
+                        }
+                    }
+                }
+            }
+        }
+        for b in 0..<blockCount {
+            starts[b + 1] += starts[b]
+        }
+        var cursor = starts
+        var faceList = [Int32](repeating: 0, count: Int(starts[blockCount]))
+        for f in 0..<faceCount {
+            guard let range = blockRange(ofFace: f) else { continue }
+            for z in range.lo.z...range.hi.z {
+                for y in range.lo.y...range.hi.y {
+                    for x in range.lo.x...range.hi.x {
+                        if let b = blockIndex[TSDFVolume.key(SIMD3<Int32>(x, y, z))] {
+                            faceList[Int(cursor[Int(b)])] = Int32(f)
+                            cursor[Int(b)] += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        let blockStarts = starts
+        let faces = faceList
+        let voxelSize = self.voxelSize
+        let truncation = self.truncation
+        let margin = voxelSize
+        let storedWeight = UInt16(min(max(weight, 1), Self.maxWeight))
+        let lowest = SIMD3<Float>(repeating: -1)
+        let highest = SIMD3<Float>(repeating: 8)
+        DispatchQueue.concurrentPerform(iterations: blockCount) { b in
+            let first = Int(blockStarts[b])
+            let last = Int(blockStarts[b + 1])
+            guard first < last else { return }
+            let corner = SIMD3<Float>(self.blocks[b]) * blockSize
+            var nearest = [Float](repeating: .greatestFiniteMagnitude, count: Self.voxelsPerBlock)
+            var signed = [Float](repeating: 0, count: Self.voxelsPerBlock)
+
+            for t in first..<last {
+                let f = Int(faces[t])
+                let ia = Int(indices[f * 3])
+                let ib = Int(indices[f * 3 + 1])
+                let ic = Int(indices[f * 3 + 2])
+                let pa = positions[ia]
+                let pb = positions[ib]
+                let pc = positions[ic]
+                let cross = simd_cross(pb - pa, pc - pa)
+                let length = simd_length(cross)
+                guard length > 1e-10 else { continue }
+                let geometric = cross / length
+                // In-plane normals of the edges, pointing into the triangle.
+                let insideAB = simd_normalize(simd_cross(geometric, pb - pa))
+                let insideBC = simd_normalize(simd_cross(geometric, pc - pb))
+                let insideCA = simd_normalize(simd_cross(geometric, pa - pc))
+                // Positive distances on the free-space side.
+                let vertexNormals: SIMD3<Float> = (normals[ia] + normals[ib] + normals[ic]) * normalSign
+                let normal = simd_dot(geometric, vertexNormals) >= 0 ? geometric : -geometric
+
+                // The block's voxels whose centers lie in the face's expanded bounding box.
+                let boxLo = simd_min(simd_min(pa, pb), pc) - reach
+                let boxHi = simd_max(simd_max(pa, pb), pc) + reach
+                let lo = ((boxLo - corner) / voxelSize - 0.5).clamped(lowerBound: lowest, upperBound: highest)
+                let hi = ((boxHi - corner) / voxelSize - 0.5).clamped(lowerBound: lowest, upperBound: highest)
+                let x0 = max(0, Int(lo.x.rounded(.up)))
+                let y0 = max(0, Int(lo.y.rounded(.up)))
+                let z0 = max(0, Int(lo.z.rounded(.up)))
+                let x1 = min(7, Int(hi.x.rounded(.down)))
+                let y1 = min(7, Int(hi.y.rounded(.down)))
+                let z1 = min(7, Int(hi.z.rounded(.down)))
+                guard x0 <= x1, y0 <= y1, z0 <= z1 else { continue }
+
+                for z in z0...z1 {
+                    for y in y0...y1 {
+                        for x in x0...x1 {
+                            let cell = SIMD3<Float>(Float(x), Float(y), Float(z)) + 0.5
+                            let p: SIMD3<Float> = corner + cell * voxelSize
+                            let offset = p - pa
+                            let d = simd_dot(offset, normal)
+                            let magnitude = abs(d)
+                            let i = x + y * 8 + z * 64
+                            guard magnitude <= truncation, magnitude < nearest[i] else { continue }
+                            guard simd_dot(offset, insideAB) >= -margin,
+                                  simd_dot(p - pb, insideBC) >= -margin,
+                                  simd_dot(p - pc, insideCA) >= -margin
+                            else { continue }
+                            nearest[i] = magnitude
+                            signed[i] = d
+                        }
+                    }
+                }
+            }
+
+            let base = b * Self.voxelsPerBlock
+            for i in 0..<Self.voxelsPerBlock where nearest[i] <= truncation {
+                let value = max(-1, min(1, signed[i] / truncation))
+                self.distances[base + i] = Int16((value * Self.distanceScale).rounded())
+                self.weights[base + i] = storedWeight
+            }
+        }
+    }
+
     // MARK: - Integration
 
     /// One depth frame, prepared for integration.

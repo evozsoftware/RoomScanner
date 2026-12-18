@@ -148,6 +148,46 @@ final class KeyframeSet: @unchecked Sendable {
         0.05 + 0.015 * z
     }
 
+    /// True when keyframe k's depth map jumps by more than an object step within `radius` depth pixels
+    /// of where p lands: p is next to an object's outline in that view. There the photo and the coarse
+    /// depth map can disagree by a few pixels, so the photo may show the object in front instead of p.
+    @inline(__always)
+    func nearDepthEdge(_ p: SIMD3<Float>, view k: Int, radius: Int) -> Bool {
+        let cam = cameras[k]
+        let c = cam.depthWorldToCamera * SIMD4<Float>(p.x, p.y, p.z, 1)
+        let z = -c.z
+        guard z > Self.near else { return false }
+        let u = cam.depthFx * c.x / z + cam.depthCx
+        let v = cam.depthCy - cam.depthFy * c.y / z
+        guard u.isFinite, v.isFinite else { return false }
+        let width = cam.depthWidth
+        let height = cam.depthHeight
+        let x = Int(min(max(u, 0), Float(width - 1)))
+        let y = Int(min(max(v, 0), Float(height - 1)))
+        let offset = cam.depthOffset
+        let center = depthValues[offset + y * width + x]
+        guard center > 0 else { return false }
+        let step = Self.edgeStep(center)
+        let left = offset + y * width + max(0, x - radius)
+        let right = offset + y * width + min(width - 1, x + radius)
+        let up = offset + max(0, y - radius) * width + x
+        let down = offset + min(height - 1, y + radius) * width + x
+        return isJump(left, from: center, step: step) || isJump(right, from: center, step: step)
+            || isJump(up, from: center, step: step) || isJump(down, from: center, step: step)
+    }
+
+    /// The smallest depth difference between neighboring samples that counts as an object outline.
+    @inline(__always)
+    static func edgeStep(_ depth: Float) -> Float {
+        0.08 + 0.04 * depth
+    }
+
+    @inline(__always)
+    private func isJump(_ index: Int, from center: Float, step: Float) -> Bool {
+        let d = depthValues[index]
+        return d > 0 && abs(d - center) > step
+    }
+
     // MARK: - Setup
 
     private static func makeCamera(_ keyframe: Keyframe, depthOffset: Int) -> KeyframeCamera {

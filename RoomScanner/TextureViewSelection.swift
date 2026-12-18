@@ -4,14 +4,20 @@ import simd
 /// Chooses one keyframe per triangle for the photo texture.
 ///
 /// 1. Every triangle lists the keyframes that see all three corners (inside the photo with a margin,
-///    consistent with the LiDAR depth) and face it, scored by facing × resolution × sharpness.
-///    Resolution counts only up to about 1.3 mm per pixel (more than the atlas can usually hold), so
-///    a slightly closer photo doesn't win by default and break a wall into many patches. Triangles
-///    that no photo passes this test for
-///    (object edges where the depth is unreliable) get a relaxed test with a penalty.
-/// 2. Several passes move each triangle to the photo its neighbors use when that photo is nearly as
-///    good (a Potts smoothness term, solved by iterated conditional modes).
-/// 3. Patches that are still tiny are merged into a neighboring patch whose photo sees them.
+///    consistent with the LiDAR depth) and face it, scored by facing × resolution × sharpness, and less
+///    where a corner lies next to an object's outline in that photo's depth map (there the photo may show
+///    the object in front instead). Resolution counts only up to about 1.3 mm per pixel (more than the
+///    atlas can usually hold), so a slightly closer photo doesn't win by default and break a wall into
+///    many patches. Triangles that no photo passes this test for (object edges where the depth is
+///    unreliable) get a relaxed test with a penalty.
+/// 2. Photo consistency: the triangle's mean color is measured in every candidate photo (small,
+///    exposure-corrected thumbnails). Photos far from the consensus of the others are dropped: they show
+///    something in front of the surface that LiDAR missed (a black chair, a person walking by), a
+///    reflection, or are misaligned there.
+/// 3. Several passes move each triangle to the photo its neighbors use when that photo is nearly as good
+///    (a Potts smoothness term, solved by iterated conditional modes). A seam costs more where the two
+///    photos disagree about the triangle's color, so seams end up where they don't show.
+/// 4. Patches that are still tiny are merged into a neighboring patch whose photo sees them.
 enum TextureViewSelection {
     static let candidatesPerFace = 8
     /// Corners must project at least this many pixels inside the photo.
@@ -19,6 +25,10 @@ enum TextureViewSelection {
     static let minFacing: Float = 0.3
     /// Pixels² per m² beyond which more resolution doesn't count (about 1.3 mm per pixel).
     static let maxTexelDensity: Float = 600_000
+    /// Score factor when a corner lies next to an object's outline in the photo's depth map.
+    static let edgePenalty: Float = 0.4
+    /// How far around a corner (depth-map pixels) to look for an outline.
+    static let edgeRadius = 3
     /// Weight of agreeing with the neighbors' photo against view quality (0…1).
     static let smoothness: Float = 1.0
     static let passes = 10
@@ -29,9 +39,18 @@ enum TextureViewSelection {
     static let mergeRelativeScore: Float = 0.15
     /// Score factor for views that only pass the relaxed visibility test.
     static let relaxedPenalty: Float = 0.25
+    /// Longer side of the thumbnails the face colors are measured in.
+    static let thumbnailSize = 512
+    /// A seam costs one neighbor agreement, plus up to this much more when the photos on its two sides
+    /// disagree about the face's color …
+    static let seamColorWeight: Float = 1.0
+    /// … reached at this color difference (sRGB distance).
+    static let seamColorScale: Float = 0.2
 
-    /// One keyframe index per face, −1 where no photo sees the face.
+    /// One keyframe index per face, −1 where no photo sees the face. `gains` are the per-keyframe exposure
+    /// gains; `vertexColors` (sRGB, optional) settle disagreements between only two photos.
     static func select(_ mesh: CapturedMesh, views: KeyframeSet, adjacency: WeldedAdjacency,
+                       gains: [SIMD3<Float>], vertexColors: [SIMD3<Float>]?,
                        progress: @escaping @Sendable (Double) -> Void) -> [Int32] {
         let faceCount = mesh.triangleCount
         let viewCount = views.count
@@ -44,14 +63,17 @@ enum TextureViewSelection {
 
         let candView = UnsafeMutableBufferPointer<Int32>.allocate(capacity: faceCount * m)
         let candScore = UnsafeMutableBufferPointer<Float>.allocate(capacity: faceCount * m)
+        let candColor = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: faceCount * m)
         candView.initialize(repeating: -1)
         candScore.initialize(repeating: 0)
+        candColor.initialize(repeating: 0)
         defer {
             candView.deallocate()
             candScore.deallocate()
+            candColor.deallocate()
         }
 
-        let scoring = ProgressCounter(total: chunks.count, from: 0, to: 0.8, report: progress)
+        let scoring = ProgressCounter(total: chunks.count, from: 0, to: 0.55, report: progress)
         DispatchQueue.concurrentPerform(iterations: chunks.count) { c in
             defer { scoring.advance() }
             let chunk = chunks[c]
@@ -64,12 +86,20 @@ enum TextureViewSelection {
                        indices: indices, sharpness: sharpness, candView: candView, candScore: candScore)
         }
 
+        measureColors(mesh, views: views, gains: gains, candView: candView, candColor: candColor) { fraction in
+            progress(0.55 + 0.3 * fraction)
+        }
+        let reference = vertexColors?.count == mesh.vertexCount ? vertexColors : nil
+        dropInconsistentViews(faceCount: faceCount, indices: indices, candView: candView, candScore: candScore,
+                              candColor: candColor, reference: reference)
+        progress(0.87)
+
         var labels = [Int32](repeating: -1, count: faceCount)
         for f in 0..<faceCount {
             labels[f] = candView[f * m]
         }
-        smooth(&labels, candView: candView, candScore: candScore, adjacency: adjacency)
-        progress(0.95)
+        smooth(&labels, candView: candView, candScore: candScore, candColor: candColor, adjacency: adjacency)
+        progress(0.96)
         mergeSmallPatches(&labels, candView: candView, candScore: candScore, adjacency: adjacency)
         progress(1)
         return labels
@@ -88,13 +118,16 @@ enum TextureViewSelection {
         let l = candidates.count
         let m = candidatesPerFace
 
-        // Where every chunk vertex lands in every candidate photo; x < 0 = not visible there.
+        // Where every chunk vertex lands in every candidate photo; x < 0 = not visible there. And whether
+        // it lies next to an object's outline in that photo's depth map.
         var table = [SIMD2<Float>](repeating: SIMD2<Float>(-1, -1), count: n * l)
+        var nearEdge = [Bool](repeating: false, count: n * l)
         for i in 0..<n {
             let p = positions[first + i]
             for j in 0..<l {
                 if let q = views.visiblePixel(p, view: candidates[j], margin: cornerMargin) {
                     table[i * l + j] = SIMD2<Float>(q.x, q.y)
+                    nearEdge[i * l + j] = views.nearDepthEdge(p, view: candidates[j], radius: edgeRadius)
                 }
             }
         }
@@ -135,8 +168,11 @@ enum TextureViewSelection {
                 let e2 = qc - qa
                 let pixelArea = abs(e1.x * e2.y - e1.y * e2.x) * 0.5
                 let resolution = max(min(pixelArea, densityCap), 0.01)
-                insert(Int32(k), score: facing * resolution * sharpness[k], at: base,
-                       candView: candView, candScore: candScore)
+                var score = facing * resolution * sharpness[k]
+                if nearEdge[ia * l + j] || nearEdge[ib * l + j] || nearEdge[ic * l + j] {
+                    score *= edgePenalty
+                }
+                insert(Int32(k), score: score, at: base, candView: candView, candScore: candScore)
             }
 
             if candView[base] < 0 {
@@ -201,18 +237,200 @@ enum TextureViewSelection {
         candScore[pos] = score
     }
 
+    // MARK: - Photo consistency
+
+    /// Measures the mean color (sRGB, exposure-corrected, see `pack`) of every face in each of its
+    /// candidate photos: at the face's center and halfway to each corner, in small thumbnails. Every photo
+    /// is decoded once. Slots that can't be measured stay 0.
+    private static func measureColors(_ mesh: CapturedMesh, views: KeyframeSet, gains: [SIMD3<Float>],
+                                      candView: UnsafeMutableBufferPointer<Int32>,
+                                      candColor: UnsafeMutableBufferPointer<UInt32>,
+                                      progress: @escaping @Sendable (Double) -> Void) {
+        let viewCount = views.count
+        let slotCount = candView.count
+        let m = candidatesPerFace
+
+        // Bucket the candidate slots by photo.
+        var starts = [Int](repeating: 0, count: viewCount + 1)
+        for s in 0..<slotCount where candView[s] >= 0 {
+            starts[Int(candView[s]) + 1] += 1
+        }
+        for k in 0..<viewCount {
+            starts[k + 1] += starts[k]
+        }
+        var cursor = starts
+        var bucketed = [Int32](repeating: 0, count: starts[viewCount])
+        for s in 0..<slotCount where candView[s] >= 0 {
+            let k = Int(candView[s])
+            bucketed[cursor[k]] = Int32(s)
+            cursor[k] += 1
+        }
+
+        let bucketStarts = starts
+        let slots = bucketed
+        let positions = mesh.vertices
+        let indices = mesh.indices
+        let one = SIMD3<Float>(repeating: 1)
+        let counter = ProgressCounter(total: viewCount, from: 0, to: 1, report: progress)
+        DispatchQueue.concurrentPerform(iterations: viewCount) { k in
+            defer { counter.advance() }
+            let range = bucketStarts[k]..<bucketStarts[k + 1]
+            guard !range.isEmpty else { return }
+            let keyframe = views.keyframes[k]
+            let image = autoreleasepool {
+                RGBAImage.load(keyframe.imageURL, maxPixelSize: thumbnailSize)
+            }
+            guard let image else { return }
+            let scale = SIMD2<Float>(Float(image.width) / Float(keyframe.imageWidth),
+                                     Float(image.height) / Float(keyframe.imageHeight))
+            let gain = k < gains.count ? gains[k] : one
+            for i in range {
+                let s = Int(slots[i])
+                let f = s / m
+                let pa = positions[Int(indices[f * 3])]
+                let pb = positions[Int(indices[f * 3 + 1])]
+                let pc = positions[Int(indices[f * 3 + 2])]
+                let center: SIMD3<Float> = (pa + pb + pc) / 3
+                var sum = SIMD3<Float>.zero
+                var count: Float = 0
+                accumulate(center, view: k, views: views, image: image, scale: scale, sum: &sum, count: &count)
+                accumulate((center + pa) * 0.5, view: k, views: views, image: image, scale: scale,
+                           sum: &sum, count: &count)
+                accumulate((center + pb) * 0.5, view: k, views: views, image: image, scale: scale,
+                           sum: &sum, count: &count)
+                accumulate((center + pc) * 0.5, view: k, views: views, image: image, scale: scale,
+                           sum: &sum, count: &count)
+                guard count > 0 else { continue }
+                let mean = sum / count
+                candColor[s] = pack(simd_min(mean * gain, one))
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func accumulate(_ p: SIMD3<Float>, view k: Int, views: KeyframeSet, image: RGBAImage,
+                                   scale: SIMD2<Float>, sum: inout SIMD3<Float>, count: inout Float) {
+        guard let q = views.project(p, view: k) else { return }
+        sum += image.sample(x: q.x * scale.x, y: q.y * scale.y)
+        count += 1
+    }
+
+    /// Removes the candidate photos whose color of the face is far from the consensus of its photos
+    /// (`PhotoConsistency`). With only two measured photos that disagree, the one far from the face's
+    /// vertex color goes when the other one matches it. The best remaining photo moves to the front.
+    private static func dropInconsistentViews(faceCount: Int, indices: [UInt32],
+                                              candView: UnsafeMutableBufferPointer<Int32>,
+                                              candScore: UnsafeMutableBufferPointer<Float>,
+                                              candColor: UnsafeMutableBufferPointer<UInt32>,
+                                              reference: [SIMD3<Float>]?) {
+        let m = candidatesPerFace
+        let batch = 4096
+        let batches = (faceCount + batch - 1) / batch
+        let close = 1.5 * PhotoConsistency.minOutlierDistance
+        DispatchQueue.concurrentPerform(iterations: batches) { b in
+            // The measured colors of one face, packed to the front, and the slot each came from.
+            var colors = [SIMD3<Float>](repeating: .zero, count: m)
+            var slotOf = [Int](repeating: 0, count: m)
+            var keep = [Bool](repeating: true, count: m)
+            var scratch = [Float](repeating: 0, count: m)
+            let first = b * batch
+            let last = min(first + batch, faceCount)
+            guard first < last else { return }
+            for f in first..<last {
+                let base = f * m
+                var count = 0
+                var measured = 0
+                while count < m && candView[base + count] >= 0 {
+                    keep[count] = true
+                    let packed = candColor[base + count]
+                    if packed != 0 {
+                        colors[measured] = unpack(packed)
+                        slotOf[measured] = count
+                        measured += 1
+                    }
+                    count += 1
+                }
+                guard measured >= 2 else { continue }
+
+                var dropped = false
+                if measured >= 3 {
+                    PhotoConsistency.forEachOutlier(in: colors, count: measured, scratch: &scratch) { i in
+                        keep[slotOf[i]] = false
+                        dropped = true
+                    }
+                } else if let reference, PhotoConsistency.disagree(colors[0], colors[1]) {
+                    let va = Int(indices[f * 3])
+                    let vb = Int(indices[f * 3 + 1])
+                    let vc = Int(indices[f * 3 + 2])
+                    guard va < reference.count, vb < reference.count, vc < reference.count else { continue }
+                    let expected: SIMD3<Float> = (reference[va] + reference[vb] + reference[vc]) / 3
+                    let d0 = simd_distance(colors[0], expected)
+                    let d1 = simd_distance(colors[1], expected)
+                    if d0 < close && d1 > d0 + PhotoConsistency.minOutlierDistance {
+                        keep[slotOf[1]] = false
+                        dropped = true
+                    } else if d1 < close && d0 > d1 + PhotoConsistency.minOutlierDistance {
+                        keep[slotOf[0]] = false
+                        dropped = true
+                    }
+                }
+                guard dropped else { continue }
+
+                // Compact the list, keeping the score order.
+                var write = base
+                for j in 0..<count where keep[j] {
+                    let read = base + j
+                    if write != read {
+                        candView[write] = candView[read]
+                        candScore[write] = candScore[read]
+                        candColor[write] = candColor[read]
+                    }
+                    write += 1
+                }
+                while write < base + count {
+                    candView[write] = -1
+                    candScore[write] = 0
+                    candColor[write] = 0
+                    write += 1
+                }
+            }
+        }
+    }
+
+    /// sRGB 0…1 as 8 bits per channel, with the top byte set so that 0 means "not measured".
+    @inline(__always)
+    private static func pack(_ c: SIMD3<Float>) -> UInt32 {
+        let r = UInt32(max(0, min(255, c.x * 255 + 0.5)))
+        let g = UInt32(max(0, min(255, c.y * 255 + 0.5)))
+        let b = UInt32(max(0, min(255, c.z * 255 + 0.5)))
+        return 0xFF00_0000 | (r << 16) | (g << 8) | b
+    }
+
+    @inline(__always)
+    private static func unpack(_ value: UInt32) -> SIMD3<Float> {
+        let r = Float((value >> 16) & 0xFF)
+        let g = Float((value >> 8) & 0xFF)
+        let b = Float(value & 0xFF)
+        return SIMD3<Float>(r, g, b) / 255
+    }
+
     // MARK: - Smoothing
 
     /// Iterated conditional modes: each face takes the candidate that maximizes
-    /// quality + smoothness × (share of neighbors using that photo).
+    /// quality − smoothness × (cost of the seams to neighbors that use another photo) / neighbors.
+    /// A seam costs 1, plus up to `seamColorWeight` when the two photos disagree about this face's color
+    /// (or one of them doesn't see it): seams move to where the photos match.
     private static func smooth(_ labels: inout [Int32], candView: UnsafeMutableBufferPointer<Int32>,
-                               candScore: UnsafeMutableBufferPointer<Float>, adjacency: WeldedAdjacency) {
+                               candScore: UnsafeMutableBufferPointer<Float>,
+                               candColor: UnsafeMutableBufferPointer<UInt32>, adjacency: WeldedAdjacency) {
         let m = candidatesPerFace
         let faceCount = labels.count
         var seen: [Int32] = []
         var counts: [Int32] = []
+        var seenColors: [UInt32] = []
         seen.reserveCapacity(32)
         counts.reserveCapacity(32)
+        seenColors.reserveCapacity(32)
         for _ in 0..<passes {
             var changed = 0
             for f in 0..<faceCount {
@@ -234,6 +452,12 @@ enum TextureViewSelection {
                     }
                 }
                 guard total > 0 else { continue }
+                // This face's color in each photo its neighbors use (0 where it has none).
+                seenColors.removeAll(keepingCapacity: true)
+                for label in seen {
+                    seenColors.append(color(at: base, in: label, candView: candView, candColor: candColor))
+                }
+
                 var bestValue = -Float.greatestFiniteMagnitude
                 var bestLabel = labels[f]
                 for j in 0..<m {
@@ -241,11 +465,12 @@ enum TextureViewSelection {
                     if k < 0 { break }
                     let quality = candScore[base + j] / best
                     if quality < minRelativeScore { break }
-                    var agree: Int32 = 0
-                    if let i = seen.firstIndex(of: k) {
-                        agree = counts[i]
+                    let own = candColor[base + j]
+                    var seams: Float = 0
+                    for i in 0..<seen.count where seen[i] != k {
+                        seams += Float(counts[i]) * seamCost(own, seenColors[i])
                     }
-                    let value = quality + smoothness * Float(agree) / Float(total)
+                    let value = quality - smoothness * seams / Float(total)
                     if value > bestValue {
                         bestValue = value
                         bestLabel = k
@@ -258,6 +483,28 @@ enum TextureViewSelection {
             }
             if changed == 0 { break }
         }
+    }
+
+    /// Cost of a seam at a face whose colors in the photos on its two sides are `a` and `b` (packed,
+    /// 0 = unknown).
+    @inline(__always)
+    private static func seamCost(_ a: UInt32, _ b: UInt32) -> Float {
+        guard a != 0, b != 0 else { return 1 + seamColorWeight }
+        let difference = simd_distance(unpack(a), unpack(b))
+        return 1 + seamColorWeight * min(1, difference / seamColorScale)
+    }
+
+    /// The packed color of the face whose candidate list starts at `base` in photo k; 0 if k isn't one
+    /// of its candidates.
+    @inline(__always)
+    private static func color(at base: Int, in k: Int32, candView: UnsafeMutableBufferPointer<Int32>,
+                              candColor: UnsafeMutableBufferPointer<UInt32>) -> UInt32 {
+        for j in 0..<candidatesPerFace {
+            let view = candView[base + j]
+            if view < 0 { break }
+            if view == k { return candColor[base + j] }
+        }
+        return 0
     }
 
     /// Merges patches with fewer than `minPatchFaces` faces into the neighboring photo most of their

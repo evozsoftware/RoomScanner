@@ -41,6 +41,7 @@ Personal iOS LiDAR room-scanning app. It won't be published, only installed on t
 - Capture: 12 MP keyframes (fallback to video frames), white balance lock, depth-frame stream, per-scan capture folder, optional raw capture in the library (size shown, deletable), scan settings sheet, app icon
 - Own processing engine: `PoseRefiner` (ICP alignment of photos and depth frames to ARKit's mesh), High/Fine mesh detail via TSDF fusion + Surface Nets (`FusedMeshBuilder`), processing summary, Reprocess from the raw capture
 - Object mode: Apple Object Capture + on-device photogrammetry → USDZ in Documents/Scans, Quick Look in the Library
+- Scan quality pass: fusion seeded with ARKit's mesh as a weak prior (`TSDFVolume.addPrior`, no holes where depth is thin; depth to 5 m); `PhotoConsistency` drops photos that disagree about a spot's color (texture candidates and vertex colors, 4 views per vertex); texture seams cost more where photos disagree; views with an object outline next to a corner (`KeyframeSet.nearDepthEdge`) score less; exposure gains skip pairs that differ > 2.7×; live coverage hint (no ceiling / no floor after 15 s → tilt up / down)
 
 ## Planned features (keep the design open for them)
 - None queued. Ask the owner what's next.
