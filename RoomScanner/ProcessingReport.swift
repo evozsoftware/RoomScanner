@@ -20,8 +20,15 @@ struct ProcessingReport: Codable, Sendable {
         let errorBeforeMM: Float
         let errorAfterMM: Float
         let keyframes: [KeyframeAlignment]
-        /// How far each depth frame's camera moved, in stream order.
+        /// How far each depth frame's camera moved, in stream order (0 for frames left out).
         let depthShiftsMM: [Float]
+        /// Frames matched only when started from their neighbors' correction.
+        var matchedFromNeighbors: Int? = nil
+        /// Frames without a match nearby that took a close neighbor's correction.
+        var placedFromNeighbors: Int? = nil
+        /// Photos (keyframe ids) and depth frames (stream indices) left out: they couldn't be lined up.
+        var droppedKeyframes: [Int]? = nil
+        var droppedDepthFrames: [Int]? = nil
     }
 
     struct Fusion: Codable, Sendable {
@@ -94,9 +101,15 @@ struct ProcessingReport: Codable, Sendable {
                                      shiftMM: motion.shift * 1000, angleDegrees: motion.angle * 180 / .pi)
         }
         var depthShifts: [Float] = []
+        var droppedDepthFrames: [Int] = []
         if let depthFrames {
             depthShifts.reserveCapacity(a.depthCorrections.count)
             for (i, correction) in a.depthCorrections.enumerated() {
+                guard let correction else {
+                    droppedDepthFrames.append(i)
+                    depthShifts.append(0)
+                    continue
+                }
                 guard let p = depthFrames.position(i) else {
                     depthShifts.append(0)
                     continue
@@ -105,9 +118,14 @@ struct ProcessingReport: Codable, Sendable {
                 depthShifts.append(simd_distance(p, SIMD3<Float>(moved.x, moved.y, moved.z)) * 1000)
             }
         }
-        return Alignment(alignedKeyframes: a.alignedKeyframes, alignedDepthFrames: a.alignedDepthFrames,
-                         medianShiftMM: a.medianShift * 1000, errorBeforeMM: a.errorBefore * 1000,
-                         errorAfterMM: a.errorAfter * 1000, keyframes: keyframes, depthShiftsMM: depthShifts)
+        var report = Alignment(alignedKeyframes: a.alignedKeyframes, alignedDepthFrames: a.alignedDepthFrames,
+                               medianShiftMM: a.medianShift * 1000, errorBeforeMM: a.errorBefore * 1000,
+                               errorAfterMM: a.errorAfter * 1000, keyframes: keyframes, depthShiftsMM: depthShifts)
+        report.matchedFromNeighbors = a.matchedFromNeighbors
+        report.placedFromNeighbors = a.placedFromNeighbors
+        report.droppedKeyframes = a.droppedKeyframeIDs
+        report.droppedDepthFrames = droppedDepthFrames
+        return report
     }
 
     /// JSON as written to processing.json and report.json: readable, and NaN or infinity as strings

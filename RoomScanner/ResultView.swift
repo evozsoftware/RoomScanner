@@ -20,6 +20,7 @@ struct ResultView: View {
 
     @EnvironmentObject private var store: ScanStore
     @State private var options: MeshPreviewOptions
+    @State private var viewpoint: MeshViewpoint = .outside
     @StateObject private var exporter = ExportModel()
     @State private var showSaveAlert = false
     @State private var saveName = ""
@@ -63,11 +64,14 @@ struct ResultView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 ZStack {
-                    MeshPreview(mesh: mesh, options: options, measurement: measurement, onTap: tapHandler)
+                    MeshPreview(mesh: mesh, options: options, viewpoint: viewpoint, measurement: measurement,
+                                onTap: tapHandler)
                     if mesh.isEmpty {
                         Text("No mesh captured yet.\nContinue scanning and move around the room.")
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.white.opacity(0.8))
+                    } else {
+                        viewControls
                     }
                 }
                 .alert("Export note",
@@ -215,6 +219,31 @@ struct ResultView: View {
                 }
             }
         }
+    }
+
+    // MARK: - View controls
+
+    /// Outside / Inside over the 3D view, with the gestures of the current one.
+    private var viewControls: some View {
+        VStack(spacing: 6) {
+            Picker("View", selection: $viewpoint) {
+                ForEach(MeshViewpoint.allCases) { point in
+                    Text(point.title).tag(point)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 240)
+            Text(viewpoint.gestures)
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.9))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+                .allowsHitTesting(false)
+            Spacer()
+        }
+        .padding(8)
     }
 
     // MARK: - Bottom panel

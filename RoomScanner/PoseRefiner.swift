@@ -8,6 +8,11 @@ import simd
 /// photos up with the surfaces they texture and keeps walls of the fused mesh from doubling.
 /// Corrections are smoothed over time (drift changes slowly); frames that can't be matched reliably
 /// (a bare wall, too little depth) take their neighbors' correction.
+///
+/// When tracking drifted far (more than the 15 cm a frame may move on its own), a frame can't be
+/// matched from its raw pose. It is tried again starting from the correction of the frames nearest in
+/// time. Frames that still can't be placed are left out when the scan needed large corrections: at
+/// their raw pose they would double the walls and smear the texture.
 enum PoseRefiner {
     /// ARKit's mesh vertices with their normals, for nearest-point lookups.
     struct Target: Sendable {
@@ -30,12 +35,19 @@ enum PoseRefiner {
     }
 
     struct Alignment: Sendable {
-        /// The keyframes with corrected poses.
+        /// The keyframes with corrected poses, without the ones left out.
         let keyframes: [Keyframe]
-        /// One correction per depth frame (identity where nothing was known).
-        let depthCorrections: [simd_float4x4]
+        /// One correction per depth frame (identity where nothing was known); nil = leave the frame out.
+        let depthCorrections: [simd_float4x4?]
         let alignedKeyframes: Int
         let alignedDepthFrames: Int
+        /// Frames matched only when started from their neighbors' correction.
+        let matchedFromNeighbors: Int
+        /// Frames without a match of their own that took a neighbor's correction (no match nearby).
+        let placedFromNeighbors: Int
+        /// Keyframes (ids) and depth frames left out because they couldn't be lined up.
+        let droppedKeyframeIDs: [Int]
+        let droppedDepthFrames: Int
         /// Median shift of the matched frames' depth points, in meters.
         let medianShift: Float
         /// Mean distance of the matched depth samples to ARKit's mesh, before and after, in meters.
@@ -49,9 +61,19 @@ enum PoseRefiner {
     static let huber: Float = 0.015
     /// Matched normals must agree at least this well (|cos|).
     static let minNormalAgreement: Float = 0.6
-    /// Larger corrections are not trusted.
+    /// Larger corrections are not trusted (from a frame's raw pose, or from where its neighbors put it).
     static let maxShift: Float = 0.15
     static let maxAngle: Float = 4 * .pi / 180
+    /// Started from a neighbor's correction, the whole correction may be this large.
+    static let maxTotalShift: Float = 0.4
+    static let maxTotalAngle: Float = 10 * .pi / 180
+    /// Unmatched frames are retried from the matched frames this close in time (seconds).
+    static let maxPredictionGap: Double = 10
+    /// A frame that still has no match takes its neighbors' correction if one is this close (seconds).
+    static let maxFallbackGap: Double = 2
+    /// When the typical correction is larger than this (meters), raw poses can't be trusted: frames that
+    /// can't be placed are left out instead of being used uncorrected.
+    static let unreliableShift: Float = 0.03
     /// Depth samples within this distance of the mesh count as inliers when judging a correction.
     static let inlierDistance: Float = 0.03
     /// Corrections of frames within this time window are blended (seconds, Gaussian sigma).
@@ -67,10 +89,11 @@ enum PoseRefiner {
         let total = keyframeCount + depthCount
         guard total > 0 else {
             return Alignment(keyframes: keyframes, depthCorrections: [], alignedKeyframes: 0, alignedDepthFrames: 0,
-                             medianShift: 0, errorBefore: 0, errorAfter: 0)
+                             matchedFromNeighbors: 0, placedFromNeighbors: 0, droppedKeyframeIDs: [],
+                             droppedDepthFrames: 0, medianShift: 0, errorBefore: 0, errorAfter: 0)
         }
 
-        // Estimate every frame independently, in parallel. Index < keyframeCount = keyframe.
+        // Index < keyframeCount = keyframe, the rest depth frames in stream order.
         let estimates = UnsafeMutableBufferPointer<Estimate?>.allocate(capacity: total)
         estimates.initialize(repeating: nil)
         let times = UnsafeMutableBufferPointer<Double>.allocate(capacity: total)
@@ -82,31 +105,61 @@ enum PoseRefiner {
             times.deallocate()
             shifts.deallocate()
         }
-        let counter = ProgressCounter(total: total, from: 0, to: 1, report: progress)
-        DispatchQueue.concurrentPerform(iterations: total) { i in
-            defer { counter.advance() }
-            var map: DepthMap?
-            var step = 8
+
+        /// Frame i's depth map (keyframes: placed at their depth camera) and its ICP sampling step.
+        func depthMap(_ i: Int) -> (map: DepthMap, step: Int)? {
             if i < keyframeCount {
                 let keyframe = keyframes[i]
-                times[i] = keyframe.timestamp
-                step = 6
-                if let data = try? Data(contentsOf: keyframe.depthURL), var decoded = DepthMap.decode(data) {
-                    decoded.transform = keyframe.depthTransform
-                    map = decoded
-                }
-            } else if let frame = depthFrames?.frame(i - keyframeCount) {
-                times[i] = frame.timestamp
-                map = frame
+                guard let data = try? Data(contentsOf: keyframe.depthURL), var decoded = DepthMap.decode(data)
+                else { return nil }
+                decoded.transform = keyframe.depthTransform
+                return (decoded, 6)
             }
-            guard let map, let result = PoseRefiner.estimate(map, target: target, step: step) else { return }
-            estimates[i] = result
-            shifts[i] = PoseRefiner.shift(of: result.correction, at: map)
+            guard let frame = depthFrames?.frame(i - keyframeCount) else { return nil }
+            return (frame, 8)
         }
 
-        // Smooth over time.
+        // 1. Every frame on its own, from its raw pose, in parallel.
+        let counter = ProgressCounter(total: total, from: 0, to: 0.8, report: progress)
+        DispatchQueue.concurrentPerform(iterations: total) { i in
+            defer { counter.advance() }
+            if i < keyframeCount {
+                times[i] = keyframes[i].timestamp
+            } else if let header = depthFrames?.header(i - keyframeCount) {
+                times[i] = header.timestamp
+            }
+            guard let loaded = depthMap(i),
+                  let result = PoseRefiner.estimate(loaded.map, target: target, step: loaded.step) else { return }
+            estimates[i] = result
+            shifts[i] = PoseRefiner.shift(of: result.correction, at: loaded.map)
+        }
+
+        // 2. Frames without a match: start again from the correction of the matched frames nearest in
+        // time, so a frame that drifted further than one ICP may move can still be lined up.
+        let neighbors = Neighbors(estimates: estimates, times: times)
+        let predictions: [Prediction?] = (0..<total).map { i in
+            estimates[i] == nil ? neighbors.predict(at: times[i]) : nil
+        }
+        let retry = (0..<total).filter { predictions[$0] != nil }
+        let retried = UnsafeMutableBufferPointer<Bool>.allocate(capacity: total)
+        retried.initialize(repeating: false)
+        defer { retried.deallocate() }
+        let retryCounter = ProgressCounter(total: max(retry.count, 1), from: 0.8, to: 1, report: progress)
+        DispatchQueue.concurrentPerform(iterations: retry.count) { k in
+            defer { retryCounter.advance() }
+            let i = retry[k]
+            guard let start = predictions[i]?.correction, let loaded = depthMap(i),
+                  let result = PoseRefiner.estimate(loaded.map, target: target, step: loaded.step, from: start)
+            else { return }
+            estimates[i] = result
+            shifts[i] = PoseRefiner.shift(of: result.correction, at: loaded.map)
+            retried[i] = true
+        }
+
+        // 3. Smooth over time.
         let order = (0..<total).sorted { times[$0] < times[$1] }
         var smoothed = [simd_float4x4](repeating: matrix_identity_float4x4, count: total)
+        var placed = [Bool](repeating: false, count: total)
         var rotations = [SIMD3<Float>](repeating: .zero, count: total)
         var translations = [SIMD3<Float>](repeating: .zero, count: total)
         var weights = [Float](repeating: 0, count: total)
@@ -145,35 +198,142 @@ enum PoseRefiner {
             guard weightSum > 0 else { continue }
             smoothed[i] = rigid(rotation: rotationMatrix(rotationSum / weightSum),
                                 translation: translationSum / weightSum)
+            placed[i] = true
         }
 
-        let corrected = (0..<keyframeCount).map { keyframes[$0].corrected(by: smoothed[$0]) }
-        let depthCorrections = Array(smoothed[keyframeCount..<total])
+        // 4. No match nearby: a close neighbor's correction, or nothing.
+        var placedFromNeighbors = 0
+        for i in 0..<total where !placed[i] {
+            guard let prediction = predictions[i], prediction.gap <= maxFallbackGap else { continue }
+            smoothed[i] = prediction.correction
+            placed[i] = true
+            placedFromNeighbors += 1
+        }
+
         var aligned = [Float]()
         var before: Float = 0
         var after: Float = 0
         var keyframesAligned = 0
         var depthAligned = 0
+        var matchedFromNeighbors = 0
         for i in 0..<total {
             guard let estimate = estimates[i] else { continue }
             if i < keyframeCount { keyframesAligned += 1 } else { depthAligned += 1 }
+            if retried[i] { matchedFromNeighbors += 1 }
             if shifts[i] >= 0 { aligned.append(shifts[i]) }
             before += estimate.errorBefore
             after += estimate.errorAfter
         }
-        let matched = Float(max(keyframesAligned + depthAligned, 1))
         aligned.sort()
+        let medianShift = aligned.isEmpty ? 0 : aligned[aligned.count / 2]
+
+        // Raw poses are only good enough to keep when the scan barely needed corrections.
+        let dropUnplaced = medianShift > unreliableShift
+        var corrected: [Keyframe] = []
+        corrected.reserveCapacity(keyframeCount)
+        var droppedKeyframeIDs: [Int] = []
+        for i in 0..<keyframeCount {
+            if dropUnplaced && !placed[i] {
+                droppedKeyframeIDs.append(keyframes[i].id)
+            } else {
+                corrected.append(keyframes[i].corrected(by: smoothed[i]))
+            }
+        }
+        var depthCorrections: [simd_float4x4?] = []
+        depthCorrections.reserveCapacity(depthCount)
+        var droppedDepthFrames = 0
+        for i in keyframeCount..<total {
+            if dropUnplaced && !placed[i] {
+                depthCorrections.append(nil)
+                droppedDepthFrames += 1
+            } else {
+                depthCorrections.append(smoothed[i])
+            }
+        }
+
+        let matched = Float(max(keyframesAligned + depthAligned, 1))
         return Alignment(keyframes: corrected, depthCorrections: depthCorrections,
                          alignedKeyframes: keyframesAligned, alignedDepthFrames: depthAligned,
-                         medianShift: aligned.isEmpty ? 0 : aligned[aligned.count / 2],
-                         errorBefore: before / matched, errorAfter: after / matched)
+                         matchedFromNeighbors: matchedFromNeighbors, placedFromNeighbors: placedFromNeighbors,
+                         droppedKeyframeIDs: droppedKeyframeIDs, droppedDepthFrames: droppedDepthFrames,
+                         medianShift: medianShift, errorBefore: before / matched, errorAfter: after / matched)
+    }
+
+    /// A correction guessed from matched frames nearby in time; `gap` = seconds to the nearest of them.
+    struct Prediction {
+        let correction: simd_float4x4
+        let gap: Double
+    }
+
+    /// The matched frames in time order, for guessing the correction of a frame between them.
+    private struct Neighbors {
+        private var times: [Double] = []
+        private var rotations: [SIMD3<Float>] = []
+        private var translations: [SIMD3<Float>] = []
+
+        init(estimates: UnsafeMutableBufferPointer<Estimate?>, times all: UnsafeMutableBufferPointer<Double>) {
+            var matched: [(time: Double, correction: simd_float4x4)] = []
+            for i in 0..<estimates.count {
+                if let estimate = estimates[i] {
+                    matched.append((all[i], estimate.correction))
+                }
+            }
+            matched.sort { $0.time < $1.time }
+            for entry in matched {
+                times.append(entry.time)
+                rotations.append(PoseRefiner.rotationVector(PoseRefiner.upperLeft(entry.correction)))
+                let c = entry.correction.columns.3
+                translations.append(SIMD3<Float>(c.x, c.y, c.z))
+            }
+        }
+
+        /// Linear blend of the matched frames just before and after `time` (or the one on one side),
+        /// nil when none is within `maxPredictionGap`.
+        func predict(at time: Double) -> Prediction? {
+            guard !times.isEmpty else { return nil }
+            // First matched frame later than `time`.
+            var low = 0
+            var high = times.count
+            while low < high {
+                let mid = (low + high) / 2
+                if times[mid] <= time { low = mid + 1 } else { high = mid }
+            }
+            let after: Int? = low < times.count && times[low] - time <= PoseRefiner.maxPredictionGap ? low : nil
+            let before: Int? = low > 0 && time - times[low - 1] <= PoseRefiner.maxPredictionGap ? low - 1 : nil
+            let rotation: SIMD3<Float>
+            let translation: SIMD3<Float>
+            let gap: Double
+            if let b = before, let a = after {
+                let span = times[a] - times[b]
+                let f = Float(span > 0 ? (time - times[b]) / span : 0.5)
+                rotation = rotations[b] * (1 - f) + rotations[a] * f
+                translation = translations[b] * (1 - f) + translations[a] * f
+                gap = min(time - times[b], times[a] - time)
+            } else if let b = before {
+                rotation = rotations[b]
+                translation = translations[b]
+                gap = time - times[b]
+            } else if let a = after {
+                rotation = rotations[a]
+                translation = translations[a]
+                gap = times[a] - time
+            } else {
+                return nil
+            }
+            return Prediction(correction: PoseRefiner.rigid(rotation: PoseRefiner.rotationMatrix(rotation),
+                                                             translation: translation),
+                              gap: gap)
+        }
     }
 
     // MARK: - One frame
 
-    /// Point-to-plane ICP of one depth map against the target. Nil when the frame can't be matched
-    /// reliably or the correction would be implausibly large.
-    static func estimate(_ map: DepthMap, target: Target, step: Int) -> Estimate? {
+    /// Point-to-plane ICP of one depth map against the target, starting from `start` (a correction guessed
+    /// from neighboring frames, or none). Nil when the frame can't be matched reliably or the correction
+    /// would be implausibly large: more than `maxShift`/`maxAngle` away from `start`, or more than
+    /// `maxTotalShift`/`maxTotalAngle` in all.
+    static func estimate(_ map: DepthMap, target: Target, step: Int,
+                         from start: simd_float4x4 = matrix_identity_float4x4) -> Estimate? {
         let local = samples(of: map, step: step)
         guard local.points.count >= 80 else { return nil }
         let pose = map.transform
@@ -195,13 +355,20 @@ enum PoseRefiner {
         let camera = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let minInliers = max(60, points.count / 5)
 
-        let initial = evaluate(points: points, normals: normals, correction: matrix_identity_float4x4,
-                               target: target)
+        let initial = evaluate(points: points, normals: normals, correction: start, target: target)
         guard initial.inliers >= minInliers / 2 else { return nil }
+        let start4 = start * SIMD4<Float>(camera.x, camera.y, camera.z, 1)
+        let startCamera = SIMD3<Float>(start4.x, start4.y, start4.z)
+        let startPivot4 = start * SIMD4<Float>(pivot.x, pivot.y, pivot.z, 1)
+        let startPivot = SIMD3<Float>(startPivot4.x, startPivot4.y, startPivot4.z)
+        let startInverse = start.inverse
 
-        var correction = matrix_identity_float4x4
+        var correction = start
         for (iteration, maxDistance) in schedule.enumerated() {
             let rotation = upperLeft(correction)
+            // Linearize around the points' current center (well conditioned when starting from a guess).
+            let center4 = correction * SIMD4<Float>(pivot.x, pivot.y, pivot.z, 1)
+            let center = SIMD3<Float>(center4.x, center4.y, center4.z)
             var equations = NormalEquations()
             for k in 0..<points.count {
                 let p4 = correction * SIMD4<Float>(points[k].x, points[k].y, points[k].z, 1)
@@ -212,7 +379,7 @@ enum PoseRefiner {
                 let r = simd_dot(n, p - match.point)
                 let size = abs(r)
                 let w: Float = size <= huber ? 1 : huber / size
-                let a = simd_cross(p - pivot, n)
+                let a = simd_cross(p - center, n)
                 equations.add(SIMD8<Double>(Double(a.x), Double(a.y), Double(a.z),
                                             Double(n.x), Double(n.y), Double(n.z), 0, 0),
                               residual: Double(r), weight: Double(w))
@@ -222,15 +389,14 @@ enum PoseRefiner {
             let omega = SIMD3<Float>(Float(x[0]), Float(x[1]), Float(x[2]))
             let t = SIMD3<Float>(Float(x[3]), Float(x[4]), Float(x[5]))
             let deltaRotation = rotationMatrix(omega)
-            let deltaTranslation = pivot - deltaRotation * pivot + t
+            let deltaTranslation = center - deltaRotation * center + t
             correction = rigid(rotation: deltaRotation, translation: deltaTranslation) * correction
 
-            let angle = simd_length(rotationVector(upperLeft(correction)))
-            let moved4 = correction * SIMD4<Float>(camera.x, camera.y, camera.z, 1)
-            let movedCamera = simd_distance(SIMD3<Float>(moved4.x, moved4.y, moved4.z), camera)
-            let pivot4 = correction * SIMD4<Float>(pivot.x, pivot.y, pivot.z, 1)
-            let movedPivot = simd_distance(SIMD3<Float>(pivot4.x, pivot4.y, pivot4.z), pivot)
-            guard angle <= maxAngle, movedCamera <= maxShift, movedPivot <= maxShift else { return nil }
+            // Plausible: the change from the start, and the whole correction.
+            let change = correction * startInverse
+            guard isPlausible(change, camera: startCamera, pivot: startPivot, shift: maxShift, angle: maxAngle),
+                  isPlausible(correction, camera: camera, pivot: pivot, shift: maxTotalShift, angle: maxTotalAngle)
+            else { return nil }
 
             if iteration >= 3 && simd_length(omega) < 1e-4 && simd_length(t) < 2e-4 {
                 break
@@ -241,6 +407,18 @@ enum PoseRefiner {
         guard final.inliers >= minInliers, final.inliers >= initial.inliers else { return nil }
         return Estimate(correction: correction, inliers: final.inliers,
                         errorBefore: initial.meanError, errorAfter: final.meanError)
+    }
+
+    /// Whether a correction moves the camera and the depth points' center by at most `shift` and turns
+    /// by at most `angle`.
+    private static func isPlausible(_ correction: simd_float4x4, camera: SIMD3<Float>, pivot: SIMD3<Float>,
+                                    shift: Float, angle: Float) -> Bool {
+        let turned = simd_length(rotationVector(upperLeft(correction)))
+        let camera4 = correction * SIMD4<Float>(camera.x, camera.y, camera.z, 1)
+        let movedCamera = simd_distance(SIMD3<Float>(camera4.x, camera4.y, camera4.z), camera)
+        let pivot4 = correction * SIMD4<Float>(pivot.x, pivot.y, pivot.z, 1)
+        let movedPivot = simd_distance(SIMD3<Float>(pivot4.x, pivot4.y, pivot4.z), pivot)
+        return turned <= angle && movedCamera <= shift && movedPivot <= shift
     }
 
     /// Inlier count and mean point-to-plane distance of the inliers with a given correction.

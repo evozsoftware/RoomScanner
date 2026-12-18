@@ -182,7 +182,7 @@ struct ScanView: View {
             Text(scanner.trackingMessage)
                 .font(.subheadline.weight(.semibold))
             Label("\(scanner.triangleCount.formatted()) triangles", systemImage: "cube")
-            Label("\(scanner.keyframeCount) photos (\(scanner.photoSource))", systemImage: "camera")
+            Label(photoLine, systemImage: "camera")
             Label("\(scanner.depthFrameCount) depth frames", systemImage: "square.3.layers.3d.down.right")
             if let hint = scanner.coverageHint {
                 Label(hint.text, systemImage: hint.systemImage)
@@ -337,6 +337,17 @@ struct ScanView: View {
             }
             .frame(maxWidth: .infinity, minHeight: 44)
         }
+    }
+
+    /// "200 photos (12 MP), best of 336" once the cap is reached: new photos still come in and replace
+    /// the ones that overlap most.
+    private var photoLine: String {
+        let kept = scanner.keyframeCount
+        let taken = scanner.photosTaken
+        if taken > kept {
+            return "\(kept) photos (\(scanner.photoSource)), best of \(taken)"
+        }
+        return "\(kept) photos (\(scanner.photoSource))"
     }
 
     private var isModeSupported: Bool {

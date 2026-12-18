@@ -80,6 +80,8 @@ final class KeyframeRecorder: @unchecked Sendable {
     private var generation = 0
     private var folder: URL?
     private var nextID = 0
+    /// Keyframes written in this scan, including the ones evicted since.
+    private var written = 0
     /// Past this count, each new keyframe evicts the most redundant one.
     private var maxKeyframes = 300
 
@@ -107,6 +109,13 @@ final class KeyframeRecorder: @unchecked Sendable {
         return stored.count
     }
 
+    /// How many keyframes this scan has written; more than `count` once the cap is reached.
+    var writtenCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return written
+    }
+
     var isBusy: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -122,6 +131,7 @@ final class KeyframeRecorder: @unchecked Sendable {
         self.maxKeyframes = max(maxKeyframes, 3)
         stored.removeAll()
         nextID = 0
+        written = 0
         lock.unlock()
     }
 
@@ -146,6 +156,7 @@ final class KeyframeRecorder: @unchecked Sendable {
             if let keyframe {
                 if job.generation == generation {
                     stored.append(keyframe)
+                    written += 1
                     while stored.count > job.maxKeyframes, let index = Self.mostRedundantIndex(in: stored) {
                         evicted.append(stored.remove(at: index))
                     }

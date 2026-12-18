@@ -32,7 +32,9 @@ struct HelpView: View {
                             + "Scan them slowly from 0.5–1 m, or use Object mode for a single object such as a chair.")
                     HelpRow("camera", "Photos",
                             "While you scan, the app keeps the sharpest photos automatically: up to 200 12 MP stills "
-                            + "or 300 video frames. They color and texture the model at Finish.")
+                            + "or 300 video frames. They color and texture the model at Finish. At the limit the "
+                            + "count stops but photos keep coming: each new one replaces the one that overlaps its "
+                            + "neighbors most, and the status card says how many were taken (\"best of 336\").")
                     HelpRow("square.3.layers.3d.down.right", "Depth frames",
                             "Several times a second the app also saves the LiDAR depth image. High and Fine mesh "
                             + "detail are rebuilt from these, and photo alignment uses them.")
@@ -54,11 +56,12 @@ struct HelpView: View {
                             + "the depth frames saw too little (far ceilings, dark objects), ARKit's mesh fills in. Higher "
                             + "detail takes longer at Finish.")
                     HelpRow("scope", "Align photos and depth",
-                            "Before texturing, every photo and depth frame is matched to the mesh to undo small "
-                            + "tracking drift: texture edges line up and walls don't double.")
+                            "Before texturing, every photo and depth frame is matched to the mesh to undo tracking "
+                            + "drift: texture edges line up and walls don't double. Frames that drifted too far are "
+                            + "matched again starting from their neighbors; the few that still don't fit are left out.")
                     HelpRow("archivebox", "Keep raw capture",
                             "Saves the photos and depth frames with the scan so it can be reprocessed later. "
-                            + "Uses 100–400 MB per scan.")
+                            + "Uses 100–600 MB per scan (megabytes; the Library shows the size).")
                 }
 
                 Section("Viewing the result") {
@@ -74,8 +77,15 @@ struct HelpView: View {
                             "Colors by what ARKit recognized: wall, floor, ceiling, table, seat, window, door.")
                     HelpRow("circle.lefthalf.filled", "Plain",
                             "Uniform gray, best for judging the shape.")
+                    HelpRow("rotate.3d", "Outside and Inside",
+                            "The switch at the top of the 3D view. Outside: drag to turn the model, pinch to come "
+                            + "closer and on into the room, two fingers to slide it. Walls between you and the room "
+                            + "are see-through, so you can look in from any side. Inside: you stand in the middle of "
+                            + "the room at eye height; drag to look around, pinch to walk, two fingers to step "
+                            + "sideways or up and down. Switching starts the view afresh.")
                     HelpRow("eye.slash", "Hide ceiling",
-                            "Removes the ceiling so you can look into the room from above.")
+                            "Removes the ceiling from the 3D view (exports keep it), e.g. to look into the room "
+                            + "from above without its edges in the way.")
                     HelpRow("ruler", "Measure",
                             "Turn it on and tap two points on the model. You get the distance plus its horizontal "
                             + "and height parts. Accuracy is about 1–2 cm, like the LiDAR mesh.")
@@ -84,7 +94,8 @@ struct HelpView: View {
                             + "are kept; flat areas lose the most triangles.")
                     HelpRow("gearshape.2", "How this model was made",
                             "Lists what processing did: how far photos and depth were shifted to line up, which mesh "
-                            + "was used, and how many photos made the texture.")
+                            + "was used, and how many photos made the texture. When tracking drifted a lot, it also "
+                            + "says how many photos and depth frames could not be lined up and were left out.")
                     HelpRow("arrow.triangle.2.circlepath", "Reprocess",
                             "Builds the model again from the raw capture with other settings, e.g. High instead of "
                             + "Standard mesh detail. Nothing is scanned again. A saved scan is updated in place.")

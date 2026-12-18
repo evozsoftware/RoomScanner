@@ -9,11 +9,41 @@ struct MeshPreviewOptions: Equatable {
     var wireframe = false
 }
 
-/// SceneKit preview of a CapturedMesh with an orbit camera. With `onTap` set, a tap on the mesh
-/// reports the world-space point (measuring tool); `measurement` is drawn on top of the mesh.
+/// Where the preview camera is: circling the model, or standing in the room.
+enum MeshViewpoint: String, CaseIterable, Identifiable {
+    case outside
+    case inside
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .outside: return "Outside"
+        case .inside: return "Inside"
+        }
+    }
+
+    /// The gestures of this view, shown over the preview.
+    var gestures: String {
+        switch self {
+        case .outside:
+            return "Drag to turn · pinch to come closer and go in · two fingers to slide. "
+                + "Walls between you and the room are see-through."
+        case .inside:
+            return "Drag to look around · pinch to walk · two fingers to step sideways or up and down."
+        }
+    }
+}
+
+/// SceneKit preview of a CapturedMesh. Outside: the camera circles the model, pinching moves it closer
+/// and on into the room. Inside: the camera stands in the room at eye height. Faces are drawn from their
+/// front only (the side the scanner saw), so walls seen from behind don't block the view into the room.
+/// With `onTap` set, a tap on the mesh reports the world-space point (measuring tool); `measurement` is
+/// drawn on top of the mesh.
 struct MeshPreview: UIViewRepresentable {
     let mesh: CapturedMesh
     let options: MeshPreviewOptions
+    var viewpoint: MeshViewpoint = .outside
     var measurement = ScanMeasurement()
     var onTap: ((SIMD3<Float>) -> Void)? = nil
 
@@ -21,7 +51,7 @@ struct MeshPreview: UIViewRepresentable {
     static let maxPreviewTextureSize = 4096
 
     @MainActor
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var meshNode: SCNNode?
         var lastOptions: MeshPreviewOptions?
         var meshID: UUID?
@@ -33,14 +63,133 @@ struct MeshPreview: UIViewRepresentable {
         var onTap: ((SIMD3<Float>) -> Void)?
         weak var tapRecognizer: UITapGestureRecognizer?
 
-        /// Hit-tests the tap against the mesh (both faces, nearest hit) and reports the point.
+        // Camera: the node, the model it was set up for, and the state of both viewpoints.
+        var cameraNode: SCNNode?
+        var cameraMeshID: UUID?
+        var viewpoint: MeshViewpoint = .outside
+        /// Outside: the point looked at, the turn around the vertical, the height angle, the distance.
+        var target = SIMD3<Float>(repeating: 0)
+        var yaw: Float = 0
+        var pitch: Float = 0
+        var distance: Float = 3
+        var maxDistance: Float = 30
+        /// Inside: where the eye is and where it looks (turn and up/down angle).
+        var eye = SIMD3<Float>(repeating: 0)
+        var lookYaw: Float = 0
+        var lookPitch: Float = 0
+
+        static let worldUp = SIMD3<Float>(0, 1, 0)
+        static let localFront = SIMD3<Float>(0, 0, -1)
+        /// Outside, the camera keeps at least this far from the point it looks at; pinching further
+        /// moves both forward.
+        static let minDistance: Float = 0.3
+
+        /// Puts the camera where the current viewpoint and its state say.
+        func updateCamera() {
+            guard let node = cameraNode else { return }
+            switch viewpoint {
+            case .outside:
+                let flat = cos(pitch)
+                let direction = SIMD3<Float>(flat * sin(yaw), sin(pitch), flat * cos(yaw))
+                let position: SIMD3<Float> = target + direction * distance
+                node.simdPosition = position
+                node.simdLook(at: target, up: Self.worldUp, localFront: Self.localFront)
+            case .inside:
+                let flat = cos(lookPitch)
+                let direction = SIMD3<Float>(-sin(lookYaw) * flat, sin(lookPitch), -cos(lookYaw) * flat)
+                node.simdPosition = eye
+                node.simdLook(at: eye + direction, up: Self.worldUp, localFront: Self.localFront)
+            }
+        }
+
+        /// The camera's view direction flattened to the floor (walking direction).
+        private func flatDirection(_ v: SIMD3<Float>) -> SIMD3<Float> {
+            let flat = SIMD3<Float>(v.x, 0, v.z)
+            let length = simd_length(flat)
+            return length > 1e-4 ? flat / length : SIMD3<Float>(0, 0, -1)
+        }
+
+        /// One finger: turn around the model (outside) or look around (inside).
+        @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            let delta = recognizer.translation(in: view)
+            recognizer.setTranslation(.zero, in: view)
+            let dx = Float(delta.x)
+            let dy = Float(delta.y)
+            switch viewpoint {
+            case .outside:
+                yaw -= dx * 0.008
+                pitch = min(max(pitch + dy * 0.008, -1.2), 1.45)
+            case .inside:
+                lookYaw += dx * 0.005
+                lookPitch = min(max(lookPitch + dy * 0.005, -1.4), 1.4)
+            }
+            updateCamera()
+        }
+
+        /// Two fingers: slide the model (outside) or step sideways and up/down (inside).
+        @objc func handleTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view, let node = cameraNode else { return }
+            let delta = recognizer.translation(in: view)
+            recognizer.setTranslation(.zero, in: view)
+            let dx = Float(delta.x)
+            let dy = Float(delta.y)
+            switch viewpoint {
+            case .outside:
+                let k = distance * 0.0015
+                let sideways: SIMD3<Float> = node.simdWorldRight * (-dx * k)
+                let upwards: SIMD3<Float> = node.simdWorldUp * (dy * k)
+                target += sideways + upwards
+            case .inside:
+                let right = flatDirection(node.simdWorldRight)
+                let sideways: SIMD3<Float> = right * (-dx * 0.004)
+                let upwards: SIMD3<Float> = Self.worldUp * (dy * 0.004)
+                eye += sideways + upwards
+            }
+            updateCamera()
+        }
+
+        /// Pinch: come closer, then on into the room (outside), or walk forward and back (inside).
+        @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+            guard let node = cameraNode else { return }
+            let scale = Float(recognizer.scale)
+            recognizer.scale = 1
+            guard scale > 0.01 else { return }
+            switch viewpoint {
+            case .outside:
+                let wanted = distance / scale
+                if wanted < Self.minDistance {
+                    // Closer than the minimum: carry the looked-at point forward, so the camera flies in.
+                    let forward = node.simdWorldFront
+                    target += forward * (max(distance, Self.minDistance) - wanted)
+                    distance = Self.minDistance
+                } else {
+                    distance = min(wanted, maxDistance)
+                }
+            case .inside:
+                let forward = flatDirection(node.simdWorldFront)
+                eye += forward * ((scale - 1) * 3)
+            }
+            updateCamera()
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            // Pinch and two-finger slide together; the one-finger turn stays on its own.
+            let pair = [gestureRecognizer, otherGestureRecognizer]
+            return pair.contains { $0 is UIPinchGestureRecognizer }
+                && pair.contains { ($0 as? UIPanGestureRecognizer)?.minimumNumberOfTouches == 2 }
+        }
+
+        /// Hit-tests the tap against the mesh (front faces, nearest hit) and reports the point.
         @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended, let onTap,
                   let view = recognizer.view as? SCNView, let meshNode
             else { return }
             let options: [SCNHitTestOption: Any] = [
                 .rootNode: meshNode,
-                .backFaceCulling: false,
+                // Faces seen from behind are not drawn, so taps go through them like the eye does.
+                .backFaceCulling: true,
                 .searchMode: SCNHitTestSearchMode.closest.rawValue,
                 .ignoreHiddenNodes: true,
             ]
@@ -57,7 +206,7 @@ struct MeshPreview: UIViewRepresentable {
         let scene = SCNScene()
         view.scene = scene
         view.backgroundColor = UIColor(white: 0.12, alpha: 1)
-        view.allowsCameraControl = true
+        view.allowsCameraControl = false
         view.autoenablesDefaultLighting = true
         view.antialiasingMode = .multisampling4X
 
@@ -72,7 +221,22 @@ struct MeshPreview: UIViewRepresentable {
         view.addGestureRecognizer(tap)
         context.coordinator.tapRecognizer = tap
 
-        configureCamera(in: view)
+        let coordinator = context.coordinator
+        let pan = UIPanGestureRecognizer(target: coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        let twoFingers = UIPanGestureRecognizer(target: coordinator,
+                                                action: #selector(Coordinator.handleTwoFingerPan(_:)))
+        twoFingers.minimumNumberOfTouches = 2
+        twoFingers.maximumNumberOfTouches = 2
+        twoFingers.delegate = coordinator
+        let pinch = UIPinchGestureRecognizer(target: coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        pinch.delegate = coordinator
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(twoFingers)
+        view.addGestureRecognizer(pinch)
+
+        coordinator.viewpoint = viewpoint
+        configureCamera(in: view, coordinator: coordinator)
         rebuildIfNeeded(view: view, coordinator: context.coordinator)
         updateTapHandling(context.coordinator)
         updateMarkers(view: view, coordinator: context.coordinator)
@@ -80,8 +244,10 @@ struct MeshPreview: UIViewRepresentable {
     }
 
     func updateUIView(_ view: SCNView, context: Context) {
-        if context.coordinator.meshID != mesh.id {
-            configureCamera(in: view)
+        let coordinator = context.coordinator
+        if coordinator.cameraMeshID != mesh.id || coordinator.viewpoint != viewpoint {
+            coordinator.viewpoint = viewpoint
+            configureCamera(in: view, coordinator: coordinator)
         }
         rebuildIfNeeded(view: view, coordinator: context.coordinator)
         updateTapHandling(context.coordinator)
@@ -111,30 +277,46 @@ struct MeshPreview: UIViewRepresentable {
 
     // MARK: - Camera
 
-    private func configureCamera(in view: SCNView) {
+    /// Starts the current viewpoint afresh for this model: outside, looking down at it from a corner;
+    /// inside, at eye height in the middle of the room.
+    private func configureCamera(in view: SCNView, coordinator: Coordinator) {
         guard let scene = view.scene else { return }
-        scene.rootNode.childNode(withName: "camera", recursively: false)?.removeFromParentNode()
-
         let c = mesh.center
         let s = mesh.size
         let radius = max(max(s.x, s.y), max(s.z, 0.5))
 
-        let camera = SCNCamera()
-        camera.fieldOfView = 60
-        camera.zNear = 0.01
-        camera.zFar = Double(radius) * 20
+        let node: SCNNode
+        if let existing = coordinator.cameraNode {
+            node = existing
+        } else {
+            node = SCNNode()
+            node.name = "camera"
+            node.camera = SCNCamera()
+            scene.rootNode.addChildNode(node)
+            coordinator.cameraNode = node
+        }
+        node.camera?.zNear = 0.01
+        node.camera?.zFar = Double(max(radius * 20, 10))
+        node.camera?.fieldOfView = coordinator.viewpoint == .inside ? 75 : 60
+        coordinator.cameraMeshID = mesh.id
+        coordinator.maxDistance = radius * 6
 
-        let node = SCNNode()
-        node.name = "camera"
-        node.camera = camera
-        node.position = SCNVector3(c.x + radius * 0.9, c.y + radius * 1.3, c.z + radius * 0.9)
-        node.look(at: SCNVector3(c.x, c.y, c.z))
-        scene.rootNode.addChildNode(node)
-
+        switch coordinator.viewpoint {
+        case .outside:
+            coordinator.target = c
+            coordinator.yaw = .pi / 4
+            coordinator.pitch = 0.8
+            coordinator.distance = radius * 1.8
+        case .inside:
+            let floorY = c.y - s.y / 2
+            let ceilingY = c.y + s.y / 2
+            let height = s.y > 0.8 ? min(floorY + 1.5, ceilingY - 0.25) : c.y
+            coordinator.eye = SIMD3<Float>(c.x, height, c.z)
+            coordinator.lookYaw = 0
+            coordinator.lookPitch = -0.1
+        }
+        coordinator.updateCamera()
         view.pointOfView = node
-        view.defaultCameraController.interactionMode = .orbitTurntable
-        view.defaultCameraController.target = SCNVector3(c.x, c.y, c.z)
-        view.defaultCameraController.inertiaEnabled = true
     }
 
     // MARK: - Geometry
@@ -174,19 +356,21 @@ struct MeshPreview: UIViewRepresentable {
         let colors = mesh.linearVertexColors(for: options.colorMode)
         let colorData = colors.withUnsafeBufferPointer { Data(buffer: $0) }
 
+        let oriented = orientedByNormals(indices, positions: mesh.vertices, normals: mesh.normals)
         let geometry = SCNGeometry(
             sources: [
                 floatSource(vertexData, .vertex, count: mesh.vertexCount, components: 3),
                 floatSource(normalData, .normal, count: mesh.vertexCount, components: 3),
                 floatSource(colorData, .color, count: mesh.vertexCount, components: 3),
             ],
-            elements: [triangles(indices)]
+            elements: [triangles(oriented)]
         )
 
         let material = SCNMaterial()
         // Photos already contain the room's lighting: show them unlit. Shade the flat palettes.
         material.lightingModel = options.colorMode.isPhotographic && mesh.hasPhotoColors ? .constant : .lambert
-        material.isDoubleSided = true
+        // Front faces only (see-through from behind); the wireframe shows every edge.
+        material.isDoubleSided = options.wireframe
         material.diffuse.contents = UIColor.white
         material.fillMode = options.wireframe ? .lines : .fill
         geometry.materials = [material]
@@ -206,18 +390,19 @@ struct MeshPreview: UIViewRepresentable {
         let normalData = textured.normals.withUnsafeBufferPointer { Data(buffer: $0) }
         let uvData = textured.uvs.withUnsafeBufferPointer { Data(buffer: $0) }
 
+        let oriented = orientedByNormals(indices, positions: textured.positions, normals: textured.normals)
         let geometry = SCNGeometry(
             sources: [
                 floatSource(positionData, .vertex, count: count, components: 3),
                 floatSource(normalData, .normal, count: count, components: 3),
                 floatSource(uvData, .texcoord, count: count, components: 2),
             ],
-            elements: [triangles(indices)]
+            elements: [triangles(oriented)]
         )
 
         let material = SCNMaterial()
         material.lightingModel = .constant
-        material.isDoubleSided = true
+        material.isDoubleSided = options.wireframe
         if let atlas {
             material.diffuse.contents = atlas
         } else {
@@ -231,6 +416,32 @@ struct MeshPreview: UIViewRepresentable {
         material.fillMode = options.wireframe ? .lines : .fill
         geometry.materials = [material]
         return geometry
+    }
+
+    /// The triangles turned so their front is the side their vertex normals point to: the open side the
+    /// scanner saw them from. Meshing leaves a few faces wound the other way, which would show as holes
+    /// once back faces are hidden.
+    static func orientedByNormals(_ indices: [UInt32], positions: [SIMD3<Float>],
+                                  normals: [SIMD3<Float>]) -> [UInt32] {
+        guard normals.count == positions.count else { return indices }
+        var result = indices
+        let count = positions.count
+        var f = 0
+        while f + 2 < result.count {
+            let a = Int(result[f])
+            let b = Int(result[f + 1])
+            let c = Int(result[f + 2])
+            if a < count, b < count, c < count {
+                let origin = positions[a]
+                let cross = simd_cross(positions[b] - origin, positions[c] - origin)
+                let normal: SIMD3<Float> = normals[a] + normals[b] + normals[c]
+                if simd_dot(cross, normal) < 0 {
+                    result.swapAt(f + 1, f + 2)
+                }
+            }
+            f += 3
+        }
+        return result
     }
 
     /// Float vector source; SIMD3<Float> and SIMD2<Float> arrays are passed with their padded stride.

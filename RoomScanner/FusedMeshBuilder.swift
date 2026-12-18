@@ -33,7 +33,8 @@ enum FusedMeshBuilder {
     /// At most this share of `maxBlocks` goes to surface only the depth frames saw.
     static let maxDepthBlockShare = 4
 
-    static func build(scaffold: CapturedMesh, frames: DepthFrameFile, corrections: [simd_float4x4]?,
+    /// `corrections`: one per depth frame (nil = leave the frame out), or nil for none.
+    static func build(scaffold: CapturedMesh, frames: DepthFrameFile, corrections: [simd_float4x4?]?,
                       detail: MeshDetail, progress: @escaping @Sendable (Double) -> Void) -> Output? {
         guard let requested = detail.voxelSize, frames.count > 0, !scaffold.isEmpty else { return nil }
 
@@ -88,11 +89,7 @@ enum FusedMeshBuilder {
             decoded.initialize(repeating: nil)
             DispatchQueue.concurrentPerform(iterations: end - start) { k in
                 let i = first + k
-                guard let map = frames.frame(i) else { return }
-                var pose = map.transform
-                if let corrections, i < corrections.count {
-                    pose = corrections[i] * pose
-                }
+                guard let map = frames.frame(i), let pose = correctedPose(of: map, frame: i, corrections) else { return }
                 let position = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
                 decoded[k] = TSDFVolume.Frame(map: map, worldToCamera: pose.inverse, position: position)
             }
@@ -165,7 +162,7 @@ enum FusedMeshBuilder {
 
     /// Centers of the `supportCell` cells where at least `minSupportFrames` depth frames saw surface with
     /// high confidence, most-seen first.
-    private static func depthSupport(frames: DepthFrameFile, corrections: [simd_float4x4]?) -> [SupportCell] {
+    private static func depthSupport(frames: DepthFrameFile, corrections: [simd_float4x4?]?) -> [SupportCell] {
         let count = frames.count
         guard count > 0 else { return [] }
         let perFrame = UnsafeMutableBufferPointer<[Int64]>.allocate(capacity: count)
@@ -175,11 +172,7 @@ enum FusedMeshBuilder {
             perFrame.deallocate()
         }
         DispatchQueue.concurrentPerform(iterations: count) { i in
-            guard let map = frames.frame(i) else { return }
-            var pose = map.transform
-            if let corrections, i < corrections.count {
-                pose = corrections[i] * pose
-            }
+            guard let map = frames.frame(i), let pose = correctedPose(of: map, frame: i, corrections) else { return }
             perFrame[i] = supportKeys(of: map, pose: pose)
         }
         var votes: [Int64: Int32] = [:]
@@ -200,6 +193,13 @@ enum FusedMeshBuilder {
     }
 
     /// The cells (keys) that one frame's high-confidence depth falls in, every second pixel.
+    /// The frame's camera-to-world after alignment; nil when alignment left the frame out.
+    private static func correctedPose(of map: DepthMap, frame i: Int, _ corrections: [simd_float4x4?]?) -> simd_float4x4? {
+        guard let corrections, i < corrections.count else { return map.transform }
+        guard let correction = corrections[i] else { return nil }
+        return correction * map.transform
+    }
+
     private static func supportKeys(of map: DepthMap, pose: simd_float4x4) -> [Int64] {
         var keys = Set<Int64>()
         let inverseCell = 1 / supportCell

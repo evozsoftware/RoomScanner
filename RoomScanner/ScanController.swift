@@ -46,6 +46,9 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var chunkCount = 0
     @Published private(set) var triangleCount = 0
     @Published private(set) var keyframeCount = 0
+    /// Photos taken in this scan; above `keyframeCount` once the cap is reached and new photos replace
+    /// the most overlapping ones.
+    @Published private(set) var photosTaken = 0
     @Published private(set) var depthFrameCount = 0
     /// What the photos are, for the status card ("12 MP", "video frames").
     @Published private(set) var photoSource = ""
@@ -210,6 +213,7 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         previousFrame = nil
         lastDepthFrame = nil
         keyframeCount = 0
+        photosTaken = 0
         depthFrameCount = 0
         scanTime = 0
         highestLook = -1
@@ -357,6 +361,8 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     private func refreshStats() {
         let photos = recorder.count
         if photos != keyframeCount { keyframeCount = photos }
+        let taken = recorder.writtenCount
+        if taken != photosTaken { photosTaken = taken }
         let depthFrames = depthRecorder.count
         if depthFrames != depthFrameCount { depthFrameCount = depthFrames }
         if statsDirty {

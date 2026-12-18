@@ -51,7 +51,7 @@ enum ScanProcessor {
         let depthFrames = capture.depthFrames()
 
         // Align photos and depth frames to ARKit's mesh.
-        var depthCorrections: [simd_float4x4]?
+        var depthCorrections: [simd_float4x4?]?
         if options.alignFrames, let target = PoseRefiner.Target(mesh: scaffold),
            !keyframes.isEmpty || depthFrames != nil {
             let stepStart = CFAbsoluteTimeGetCurrent()
@@ -63,7 +63,7 @@ enum ScanProcessor {
                                                                    depthFrames: depthFrames)
             keyframes = alignment.keyframes
             depthCorrections = alignment.depthCorrections
-            notes.append(alignmentNote(alignment, keyframes: keyframes.count, depthFrames: depthFrames?.count ?? 0))
+            notes.append(alignmentNote(alignment, keyframes: input.count, depthFrames: depthFrames?.count ?? 0))
             diagnostics.seconds["align"] = CFAbsoluteTimeGetCurrent() - stepStart
         }
 
@@ -171,6 +171,16 @@ enum ScanProcessor {
             text += " and \(a.alignedDepthFrames) of \(depthFrames) depth frames"
         }
         text += " to ARKit's mesh: typical shift \(shift) mm, mean distance \(before) → \(after) mm."
+        if a.matchedFromNeighbors > 0 {
+            text += " \(a.matchedFromNeighbors) of them had drifted too far to match on their own and were "
+                + "matched from their neighbors' correction."
+        }
+        let droppedPhotos = a.droppedKeyframeIDs.count
+        if droppedPhotos > 0 || a.droppedDepthFrames > 0 {
+            text += " Tracking drifted a lot in this scan: \(droppedPhotos) photos and \(a.droppedDepthFrames) "
+                + "depth frames could not be lined up and were left out, so they don't double walls or smear "
+                + "the texture."
+        }
         return text
     }
 }
