@@ -7,14 +7,19 @@ import simd
 enum PhotoConsistency {
     /// A color is an outlier only when it is farther than this from the consensus (sRGB distance, 0…√3) …
     static let minOutlierDistance: Float = 0.12
-    /// … and farther than this many times the typical distance of all the colors from the consensus.
+    /// … and farther than this many times the typical distance of all the colors from the consensus …
     static let outlierSpread: Float = 2.5
+    /// … and, on an edge or a line, farther than this many times the consensus photo's contrast there
+    /// (how much its color changes within a few pixels): a few millimeters of misalignment change the
+    /// color a lot on an edge, which is no reason to drop a photo.
+    static let edgeTolerance: Float = 1.0
 
     /// Calls `reject` with the index of every outlier among the first `count` colors (it takes three or
     /// more): those far from their medoid, the color with the smallest total distance to the others.
-    /// `scratch` must have room for `count` values.
+    /// `scratch` must have room for `count` values. `contrast` (optional, same order as `colors`) raises
+    /// the cutoff on edges.
     static func forEachOutlier(in colors: [SIMD3<Float>], count: Int, scratch: inout [Float],
-                               _ reject: (Int) -> Void) {
+                               contrast: [Float]? = nil, _ reject: (Int) -> Void) {
         guard count >= 3 else { return }
         var medoid = 0
         var smallest = Float.greatestFiniteMagnitude
@@ -34,16 +39,19 @@ enum PhotoConsistency {
         }
         // The median distance (the medoid's own 0 included) sets how much spread is normal here.
         sortPrefix(&scratch, count: count)
-        let cutoff = max(minOutlierDistance, outlierSpread * scratch[count / 2])
+        var cutoff = max(minOutlierDistance, outlierSpread * scratch[count / 2])
+        if let contrast, medoid < contrast.count {
+            cutoff = max(cutoff, edgeTolerance * contrast[medoid])
+        }
         for i in 0..<count where simd_distance(colors[i], center) > cutoff {
             reject(i)
         }
     }
 
-    /// Whether two colors clearly disagree. With only two photos there is no consensus, so the caller
-    /// decides which one to trust.
-    static func disagree(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Bool {
-        simd_distance(a, b) > 2 * minOutlierDistance
+    /// Whether two colors clearly disagree (more so on an edge with the given contrast). With only two
+    /// photos there is no consensus, so the caller decides which one to trust.
+    static func disagree(_ a: SIMD3<Float>, _ b: SIMD3<Float>, contrast: Float = 0) -> Bool {
+        simd_distance(a, b) > max(2 * minOutlierDistance, edgeTolerance * contrast)
     }
 
     /// Sorts the first `count` values ascending (a handful at most).

@@ -9,14 +9,18 @@ import simd
 ///    the object in front instead). Resolution counts only up to about 1.3 mm per pixel (more than the
 ///    atlas can usually hold), so a slightly closer photo doesn't win by default and break a wall into
 ///    many patches. Triangles that no photo passes this test for (object edges where the depth is
-///    unreliable) get a relaxed test with a penalty.
+///    unreliable) get a relaxed test with a penalty, and as a last resort photos that see them at a
+///    grazing angle.
 /// 2. Photo consistency: the triangle's mean color is measured in every candidate photo (small,
-///    exposure-corrected thumbnails). Photos far from the consensus of the others are dropped: they show
+///    exposure-corrected thumbnails, averaged over a few pixels), together with how sharply the color
+///    changes there (contrast). Photos far from the consensus of the others are dropped: they show
 ///    something in front of the surface that LiDAR missed (a black chair, a person walking by), a
-///    reflection, or are misaligned there.
+///    reflection, or are misaligned there. On edges (blind slats, frames) the allowed difference grows
+///    with the contrast, since a few millimeters of misalignment change the color a lot there.
 /// 3. Several passes move each triangle to the photo its neighbors use when that photo is nearly as good
 ///    (a Potts smoothness term, solved by iterated conditional modes). A seam costs more where the two
-///    photos disagree about the triangle's color, so seams end up where they don't show.
+///    photos disagree about the triangle's color and where the color changes sharply (an edge, where a
+///    seam would show as a step), so seams end up in plain areas where they don't show.
 /// 4. Patches that are still tiny are merged into a neighboring patch whose photo sees them.
 enum TextureViewSelection {
     static let candidatesPerFace = 8
@@ -39,13 +43,25 @@ enum TextureViewSelection {
     static let mergeRelativeScore: Float = 0.15
     /// Score factor for views that only pass the relaxed visibility test.
     static let relaxedPenalty: Float = 0.25
+    /// Last resort for faces no photo sees at `minFacing` or better: photos that see them at least this
+    /// squarely (about 84° off the normal), with `grazingPenalty`. A stretched texture beats a flat color.
+    static let minGrazingFacing: Float = 0.1
+    static let grazingPenalty: Float = 0.1
     /// Longer side of the thumbnails the face colors are measured in.
     static let thumbnailSize = 512
     /// A seam costs one neighbor agreement, plus up to this much more when the photos on its two sides
     /// disagree about the face's color …
     static let seamColorWeight: Float = 1.0
-    /// … reached at this color difference (sRGB distance).
+    /// … reached at this color difference (sRGB distance) …
     static let seamColorScale: Float = 0.2
+    /// … and up to this much more on an edge in either photo (a seam along or across an edge shows as a
+    /// step when the photos are a few millimeters apart) …
+    static let seamEdgeWeight: Float = 1.0
+    /// … reached at this contrast (sRGB distance within `contrastRadius`).
+    static let seamEdgeScale: Float = 0.3
+    /// Thumbnail pixels between the face center and the samples that measure its contrast (and that
+    /// its color is averaged over).
+    static let contrastRadius: Float = 2
 
     /// One keyframe index per face, −1 where no photo sees the face. `gains` are the per-keyframe exposure
     /// gains; `vertexColors` (sRGB, optional) settle disagreements between only two photos.
@@ -151,6 +167,7 @@ enum TextureViewSelection {
             let densityCap = length * 0.5 * maxTexelDensity
             let centroid = (pa + pb + pc) / 3
             let base = f * m
+            var grazing = false
             for j in 0..<l {
                 let qa = table[ia * l + j]
                 if qa.x < 0 { continue }
@@ -163,7 +180,12 @@ enum TextureViewSelection {
                 let distance = simd_length(toCamera)
                 if distance < 0.05 { continue }
                 let facing = simd_dot(normal, toCamera) / distance
-                if facing < minFacing { continue }
+                if facing < minFacing {
+                    if facing >= minGrazingFacing {
+                        grazing = true
+                    }
+                    continue
+                }
                 let e1 = qb - qa
                 let e2 = qc - qa
                 let pixelArea = abs(e1.x * e2.y - e1.y * e2.x) * 0.5
@@ -175,13 +197,37 @@ enum TextureViewSelection {
                 insert(Int32(k), score: score, at: base, candView: candView, candScore: candScore)
             }
 
-            if candView[base] < 0 {
+            let seenSquarely = candView[base] >= 0
+            if !seenSquarely {
                 for j in 0..<l {
                     let k = candidates[j]
                     guard let score = relaxedScore(view: k, corners: (pa, pb, pc), normal: normal,
                                                    centroid: centroid, densityCap: densityCap, views: views)
                     else { continue }
                     insert(Int32(k), score: score * sharpness[k], at: base, candView: candView, candScore: candScore)
+                }
+            }
+
+            // Last resort (they score far lower than the relaxed views): photos that see the face, depth
+            // test passed, at a grazing angle.
+            if grazing && !seenSquarely {
+                for j in 0..<l {
+                    let qa = table[ia * l + j]
+                    let qb = table[ib * l + j]
+                    let qc = table[ic * l + j]
+                    if qa.x < 0 || qb.x < 0 || qc.x < 0 { continue }
+                    let k = candidates[j]
+                    let toCamera = views.cameras[k].position - centroid
+                    let distance = simd_length(toCamera)
+                    if distance < 0.05 { continue }
+                    let facing = simd_dot(normal, toCamera) / distance
+                    if facing < minGrazingFacing { continue }
+                    let e1 = qb - qa
+                    let e2 = qc - qa
+                    let pixelArea = abs(e1.x * e2.y - e1.y * e2.x) * 0.5
+                    let resolution = max(min(pixelArea, densityCap), 0.01)
+                    let score = facing * resolution * sharpness[k] * grazingPenalty
+                    insert(Int32(k), score: score, at: base, candView: candView, candScore: candScore)
                 }
             }
         }
@@ -240,8 +286,10 @@ enum TextureViewSelection {
     // MARK: - Photo consistency
 
     /// Measures the mean color (sRGB, exposure-corrected, see `pack`) of every face in each of its
-    /// candidate photos: at the face's center and halfway to each corner, in small thumbnails. Every photo
-    /// is decoded once. Slots that can't be measured stay 0.
+    /// candidate photos, in small thumbnails: at the face's center, halfway to each corner, and
+    /// `contrastRadius` pixels around the center. The contrast is how far those four samples around the
+    /// center differ from it at most (high on an edge or a line). Every photo is decoded once. Slots that
+    /// can't be measured stay 0.
     private static func measureColors(_ mesh: CapturedMesh, views: KeyframeSet, gains: [SIMD3<Float>],
                                       candView: UnsafeMutableBufferPointer<Int32>,
                                       candColor: UnsafeMutableBufferPointer<UInt32>,
@@ -271,6 +319,8 @@ enum TextureViewSelection {
         let positions = mesh.vertices
         let indices = mesh.indices
         let one = SIMD3<Float>(repeating: 1)
+        let r = contrastRadius
+        let offsets: [SIMD2<Float>] = [SIMD2<Float>(r, 0), SIMD2<Float>(-r, 0), SIMD2<Float>(0, r), SIMD2<Float>(0, -r)]
         let counter = ProgressCounter(total: viewCount, from: 0, to: 1, report: progress)
         DispatchQueue.concurrentPerform(iterations: viewCount) { k in
             defer { counter.advance() }
@@ -291,18 +341,28 @@ enum TextureViewSelection {
                 let pb = positions[Int(indices[f * 3 + 1])]
                 let pc = positions[Int(indices[f * 3 + 2])]
                 let center: SIMD3<Float> = (pa + pb + pc) / 3
-                var sum = SIMD3<Float>.zero
-                var count: Float = 0
-                accumulate(center, view: k, views: views, image: image, scale: scale, sum: &sum, count: &count)
+                guard let q = views.project(center, view: k) else { continue }
+                let x = q.x * scale.x
+                let y = q.y * scale.y
+                let middle = image.sample(x: x, y: y)
+                var sum = middle
+                var count: Float = 1
+                var contrast: Float = 0
+                for offset in offsets {
+                    let color = image.sample(x: x + offset.x, y: y + offset.y)
+                    sum += color
+                    count += 1
+                    contrast = max(contrast, simd_distance(color, middle))
+                }
                 accumulate((center + pa) * 0.5, view: k, views: views, image: image, scale: scale,
                            sum: &sum, count: &count)
                 accumulate((center + pb) * 0.5, view: k, views: views, image: image, scale: scale,
                            sum: &sum, count: &count)
                 accumulate((center + pc) * 0.5, view: k, views: views, image: image, scale: scale,
                            sum: &sum, count: &count)
-                guard count > 0 else { continue }
                 let mean = sum / count
-                candColor[s] = pack(simd_min(mean * gain, one))
+                let average = (gain.x + gain.y + gain.z) / 3
+                candColor[s] = pack(simd_min(mean * gain, one), contrast: contrast * average)
             }
         }
     }
@@ -330,6 +390,7 @@ enum TextureViewSelection {
         DispatchQueue.concurrentPerform(iterations: batches) { b in
             // The measured colors of one face, packed to the front, and the slot each came from.
             var colors = [SIMD3<Float>](repeating: .zero, count: m)
+            var contrasts = [Float](repeating: 0, count: m)
             var slotOf = [Int](repeating: 0, count: m)
             var keep = [Bool](repeating: true, count: m)
             var scratch = [Float](repeating: 0, count: m)
@@ -345,6 +406,7 @@ enum TextureViewSelection {
                     let packed = candColor[base + count]
                     if packed != 0 {
                         colors[measured] = unpack(packed)
+                        contrasts[measured] = unpackContrast(packed)
                         slotOf[measured] = count
                         measured += 1
                     }
@@ -354,11 +416,14 @@ enum TextureViewSelection {
 
                 var dropped = false
                 if measured >= 3 {
-                    PhotoConsistency.forEachOutlier(in: colors, count: measured, scratch: &scratch) { i in
+                    PhotoConsistency.forEachOutlier(in: colors, count: measured, scratch: &scratch,
+                                                    contrast: contrasts) { i in
                         keep[slotOf[i]] = false
                         dropped = true
                     }
-                } else if let reference, PhotoConsistency.disagree(colors[0], colors[1]) {
+                } else if let reference,
+                          PhotoConsistency.disagree(colors[0], colors[1],
+                                                    contrast: min(contrasts[0], contrasts[1])) {
                     let va = Int(indices[f * 3])
                     let vb = Int(indices[f * 3 + 1])
                     let vc = Int(indices[f * 3 + 2])
@@ -397,13 +462,21 @@ enum TextureViewSelection {
         }
     }
 
-    /// sRGB 0…1 as 8 bits per channel, with the top byte set so that 0 means "not measured".
+    /// sRGB 0…1 as 8 bits per channel, and the contrast (0…1) in the top byte as 1…255, so that 0 means
+    /// "not measured".
     @inline(__always)
-    private static func pack(_ c: SIMD3<Float>) -> UInt32 {
+    private static func pack(_ c: SIMD3<Float>, contrast: Float) -> UInt32 {
         let r = UInt32(max(0, min(255, c.x * 255 + 0.5)))
         let g = UInt32(max(0, min(255, c.y * 255 + 0.5)))
         let b = UInt32(max(0, min(255, c.z * 255 + 0.5)))
-        return 0xFF00_0000 | (r << 16) | (g << 8) | b
+        let e = 1 + UInt32(max(0, min(254, contrast * 254 + 0.5)))
+        return (e << 24) | (r << 16) | (g << 8) | b
+    }
+
+    @inline(__always)
+    private static func unpackContrast(_ value: UInt32) -> Float {
+        guard value != 0 else { return 0 }
+        return Float((value >> 24) &- 1) / 254
     }
 
     @inline(__always)
@@ -419,7 +492,8 @@ enum TextureViewSelection {
     /// Iterated conditional modes: each face takes the candidate that maximizes
     /// quality − smoothness × (cost of the seams to neighbors that use another photo) / neighbors.
     /// A seam costs 1, plus up to `seamColorWeight` when the two photos disagree about this face's color
-    /// (or one of them doesn't see it): seams move to where the photos match.
+    /// (or one of them doesn't see it), plus up to `seamEdgeWeight` on an edge: seams move to plain areas
+    /// where the photos match.
     private static func smooth(_ labels: inout [Int32], candView: UnsafeMutableBufferPointer<Int32>,
                                candScore: UnsafeMutableBufferPointer<Float>,
                                candColor: UnsafeMutableBufferPointer<UInt32>, adjacency: WeldedAdjacency) {
@@ -489,9 +563,12 @@ enum TextureViewSelection {
     /// 0 = unknown).
     @inline(__always)
     private static func seamCost(_ a: UInt32, _ b: UInt32) -> Float {
-        guard a != 0, b != 0 else { return 1 + seamColorWeight }
+        guard a != 0, b != 0 else { return 1 + seamColorWeight + seamEdgeWeight }
         let difference = simd_distance(unpack(a), unpack(b))
-        return 1 + seamColorWeight * min(1, difference / seamColorScale)
+        let edge = max(unpackContrast(a), unpackContrast(b))
+        let colorCost = seamColorWeight * min(1, difference / seamColorScale)
+        let edgeCost = seamEdgeWeight * min(1, edge / seamEdgeScale)
+        return 1 + colorCost + edgeCost
     }
 
     /// The packed color of the face whose candidate list starts at `base` in photo k; 0 if k isn't one
