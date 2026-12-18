@@ -1,9 +1,10 @@
 import Foundation
 import simd
 
-/// Closes small holes in the fused surface: loops of open edges (edges with one face) up to
-/// `maxPerimeter` long, with surface around them, are triangulated without new vertices and wound like
-/// their neighbors. The outer edge of what was scanned, long gaps, and edges that touch other open
+/// Closes holes in the fused surface: loops of open edges (edges with one face) with surface around them,
+/// up to `maxPerimeter` long, or up to `maxFlatPerimeter` when they are flat (a gap in a wall or the
+/// ceiling that no depth frame saw), are triangulated without new vertices and wound like their
+/// neighbors. The outer edge of what was scanned, long or uneven gaps, and edges that touch other open
 /// edges at a vertex stay open.
 enum HoleFiller {
     struct Result {
@@ -12,10 +13,16 @@ enum HoleFiller {
         var area: Float = 0
     }
 
-    /// Longest hole outline that is closed (m).
+    /// Longest hole outline that is closed whatever its shape (m) …
     static let maxPerimeter: Float = 1.5
+    /// … and the longest when it is flat: its outline within `maxFlatRMS` (and `maxFlatDeviation` at
+    /// most) of a plane, and the surface around it clearly facing the same way.
+    static let maxFlatPerimeter: Float = 4.0
+    static let maxFlatRMS: Float = 0.02
+    static let maxFlatDeviation: Float = 0.05
+    static let minFlatAlignment: Float = 0.5
     /// Most edges around one hole (the triangulation takes n³ steps).
-    static let maxEdges = 400
+    static let maxEdges = 600
     /// The new surface may lean against its neighbors' normals by at most this much (cosine): the outer
     /// edge of a flat sheet would get a fill that folds back over the sheet (−1) and stays open.
     static let minAlignment: Float = -0.25
@@ -153,8 +160,8 @@ enum HoleFiller {
         max(1, Int.bitWidth - max(n - 1, 1).leadingZeroBitCount)
     }
 
-    /// Triangles (loop positions i < m < j) that close the loop, or nil when the loop is too long or
-    /// is the outer edge of a sheet rather than a hole.
+    /// Triangles (loop positions i < m < j) that close the loop, or nil when the loop is too long, too
+    /// uneven for its length, or the outer edge of a sheet rather than a hole.
     private static func fillTriangles(points: [SIMD3<Float>], faces: [Int], positions: [SIMD3<Float>],
                                       indices: [UInt32]) -> [SIMD3<Int32>]? {
         let n = points.count
@@ -164,7 +171,7 @@ enum HoleFiller {
             perimeter += simd_distance(points[k], points[(k + 1) % n])
             centroid += points[k]
         }
-        guard perimeter <= maxPerimeter else { return nil }
+        guard perimeter <= maxFlatPerimeter else { return nil }
         centroid /= Float(n)
 
         // Area vector of the loop as it runs (relative to its centroid for precision); the fill runs the
@@ -194,8 +201,23 @@ enum HoleFiller {
         around /= Float(max(faces.count, 1))
         // A hole in a sheet: the fill faces the same way as the sheet (≈ +1). The end of a tube: the
         // neighbors' normals cancel out (≈ 0), and a cap is right. The outer edge of a sheet: ≈ −1.
-        let alignment = simd_dot(fillNormal / fillLength, around)
+        let unit = fillNormal / fillLength
+        let alignment = simd_dot(unit, around)
         guard alignment > minAlignment else { return nil }
+
+        if perimeter > maxPerimeter {
+            // Long outlines only when flat and clearly a hole in the surface around them.
+            guard alignment > minFlatAlignment else { return nil }
+            var squares: Float = 0
+            var deviation: Float = 0
+            for p in points {
+                let d = abs(simd_dot(p - centroid, unit))
+                squares += d * d
+                deviation = max(deviation, d)
+            }
+            let rms = (squares / Float(n)).squareRoot()
+            guard rms <= maxFlatRMS, deviation <= maxFlatDeviation else { return nil }
+        }
         return triangulate(points)
     }
 
