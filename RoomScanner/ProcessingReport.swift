@@ -35,6 +35,13 @@ struct ProcessingReport: Codable, Sendable {
         /// After floating pieces were removed.
         let afterCleanupTriangles: Int
         let finalTriangles: Int
+        /// Blocks added where only depth frames saw surface (outside ARKit's mesh band).
+        var depthBlocks: Int? = nil
+        /// 4 cm cells that at least three depth frames saw with high confidence.
+        var supportCells: Int? = nil
+        /// Holes closed after extraction and their total area (m²).
+        var filledHoles: Int? = nil
+        var filledArea: Float? = nil
     }
 
     /// A photo's exposure and white-balance gain (multiplies its sRGB colors).

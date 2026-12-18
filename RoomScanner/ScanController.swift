@@ -18,17 +18,20 @@ enum ScanPhase: Equatable {
 enum CoverageHint: Equatable {
     case tiltUp
     case tiltDown
+    case lookUpMore
 
     var text: String {
         switch self {
         case .tiltUp: return "Tilt the phone up: the tops of the walls and the ceiling aren't captured yet."
         case .tiltDown: return "Tilt the phone down: the floor isn't captured yet."
+        case .lookUpMore:
+            return "Look up more often: few photos show the tops of the walls, the corners and the ceiling."
         }
     }
 
     var systemImage: String {
         switch self {
-        case .tiltUp: return "arrow.up.circle"
+        case .tiltUp, .lookUpMore: return "arrow.up.circle"
         case .tiltDown: return "arrow.down.circle"
         }
     }
@@ -94,6 +97,8 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     /// Steepest the camera has looked up and down so far (sine of the angle to the horizon).
     private var highestLook: Float = -1
     private var lowestLook: Float = 1
+    /// Seconds of scanning spent looking up by more than `upLook`.
+    private var lookUpTime: TimeInterval = 0
     /// Ceiling and floor faces in ARKit's mesh; nil until counted, or when the mesh has no surface types.
     private var ceilingFaces: Int?
     private var floorFaces = 0
@@ -104,6 +109,12 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     /// Having looked up or down this steeply (sine of 45°) ends the hint even when ARKit found no ceiling
     /// or floor there, e.g. a ceiling out of the LiDAR's reach.
     static let steepLook: Float = 0.7
+    /// Looking up by more than this (sine of 20°) counts as looking at the tops of the walls.
+    static let upLook: Float = 0.34
+    /// Less than this share of the scanning time spent looking up brings up "look up more often"; it
+    /// goes away again at `lookUpEnough`.
+    static let lookUpShare: Double = 0.08
+    static let lookUpEnough: Double = 0.12
 
     private struct CameraPose {
         let time: TimeInterval
@@ -203,6 +214,7 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         scanTime = 0
         highestLook = -1
         lowestLook = 1
+        lookUpTime = 0
         ceilingFaces = nil
         floorFaces = 0
         coverageHint = nil
@@ -259,14 +271,29 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
             config.frameSemantics.insert(.sceneDepth)
         }
         config.environmentTexturing = .none
+        if useHighRes {
+            Self.useHighResVideoFormat(config)
+        }
         return config
     }
 
-    /// Tracking only, for the camera preview before Start.
+    /// Tracking only, for the camera preview before Start. With 12 MP photos on, it already runs the
+    /// camera mode the scan uses, so Start doesn't have to switch modes.
     private func makePreviewConfiguration() -> ARWorldTrackingConfiguration {
         let config = ARWorldTrackingConfiguration()
         config.environmentTexturing = .none
+        if ScanSettings.highResPhotos {
+            Self.useHighResVideoFormat(config)
+        }
         return config
+    }
+
+    /// `captureHighResolutionFrame` only delivers full 12 MP stills in the camera mode ARKit recommends
+    /// for it; in the default mode the stills are binned to 2016×1512 (3 MP).
+    private static func useHighResVideoFormat(_ config: ARWorldTrackingConfiguration) {
+        if let format = ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing {
+            config.videoFormat = format
+        }
     }
 
     private func runPreview(options: ARSession.RunOptions) {
@@ -371,15 +398,22 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         floorFaces = floor
     }
 
-    /// Ceiling first (the tops of the walls come with it), then floor; nothing while paused, in the first
-    /// seconds, or after the user has looked steeply that way.
+    /// Ceiling first (the tops of the walls come with it), then floor, then too little time spent looking
+    /// up (high walls and upper corners end up missing or blurry even when some ceiling was captured);
+    /// nothing while paused, in the first seconds, or after the user has looked steeply that way.
     private func updateCoverageHint() {
         var hint: CoverageHint?
-        if phase == .scanning, scanTime >= Self.coverageHintDelay, let ceilingFaces {
-            if ceilingFaces < Self.minCoverageFaces && highestLook < Self.steepLook {
+        if phase == .scanning, scanTime >= Self.coverageHintDelay {
+            if let ceilingFaces, ceilingFaces < Self.minCoverageFaces, highestLook < Self.steepLook {
                 hint = .tiltUp
-            } else if floorFaces < Self.minCoverageFaces && lowestLook > -Self.steepLook {
+            } else if ceilingFaces != nil, floorFaces < Self.minCoverageFaces, lowestLook > -Self.steepLook {
                 hint = .tiltDown
+            } else {
+                let share = lookUpTime / max(scanTime, 1)
+                let limit = coverageHint == .lookUpMore ? Self.lookUpEnough : Self.lookUpShare
+                if share < limit {
+                    hint = .lookUpMore
+                }
             }
         }
         if hint != coverageHint {
@@ -399,10 +433,14 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         guard phase == .scanning, case .normal = camera.trackingState else { return }
 
         // For the coverage hint: scanning time and how steeply the phone has looked up and down.
-        if let previous {
-            scanTime += min(max(pose.time - previous.time, 0), 0.25)
-        }
         let look = pose.forward.y
+        if let previous {
+            let step = min(max(pose.time - previous.time, 0), 0.25)
+            scanTime += step
+            if look > Self.upLook {
+                lookUpTime += step
+            }
+        }
         if look > highestLook { highestLook = look }
         if look < lowestLook { lowestLook = look }
 
@@ -493,7 +531,9 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         highResFailures = 0
-        let source = capture.imageWidth >= 3000 ? "12 MP" : "\(capture.imageWidth)×\(capture.imageHeight) stills"
+        let source = capture.imageWidth >= 3000
+            ? "12 MP"
+            : "\(capture.imageWidth)×\(capture.imageHeight) stills (no 12 MP on this phone)"
         if source != photoSource {
             photoSource = source
         }

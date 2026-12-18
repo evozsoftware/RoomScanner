@@ -1,9 +1,10 @@
 import Foundation
 import simd
 
-/// The high-detail mesh: seeds a TSDF volume around ARKit's mesh with that mesh, fuses the depth-frame
-/// stream into it, extracts the surface, removes small floating pieces, simplifies flat areas, and
-/// copies ARKit's surface types (wall, floor, …) onto it.
+/// The high-detail mesh: seeds a TSDF volume around ARKit's mesh (and around what several depth frames
+/// saw that ARKit's mesh lacks) with that mesh, fuses the depth-frame stream into it, extracts the
+/// surface, removes small floating pieces, closes small holes, simplifies flat areas, and copies ARKit's
+/// surface types (wall, floor, …) onto it.
 enum FusedMeshBuilder {
     struct Output {
         let mesh: CapturedMesh
@@ -25,23 +26,47 @@ enum FusedMeshBuilder {
     /// Pieces of the surface smaller than this (m²) are removed as noise.
     static let minComponentArea: Float = 0.01
     static let framesPerBatch = 24
+    /// Depth frames vote for these cells (m) where they saw surface with high confidence.
+    static let supportCell: Float = 0.04
+    /// A cell needs high-confidence depth from this many frames before it gets voxels of its own.
+    static let minSupportFrames = 3
+    /// At most this share of `maxBlocks` goes to surface only the depth frames saw.
+    static let maxDepthBlockShare = 4
 
     static func build(scaffold: CapturedMesh, frames: DepthFrameFile, corrections: [simd_float4x4]?,
                       detail: MeshDetail, progress: @escaping @Sendable (Double) -> Void) -> Output? {
         guard let requested = detail.voxelSize, frames.count > 0, !scaffold.isEmpty else { return nil }
 
-        // Allocate around ARKit's mesh; coarser voxels if the area is too large for the memory budget.
+        // Where several depth frames saw surface with high confidence (ARKit's mesh often misses thin
+        // parts such as chair legs; without voxels there they could never appear).
+        let seen = depthSupport(frames: frames, corrections: corrections)
+        progress(0.03)
+
+        // Allocate around ARKit's mesh and around what only the depth frames saw; coarser voxels if the
+        // area is too large for the memory budget.
         var volume: TSDFVolume?
         var voxel = requested
+        var depthBlocks = 0
         var candidates: [Float] = [requested]
         if requested < 0.02 { candidates.append(0.02) }
         if requested < 0.03 { candidates.append(0.03) }
         for candidate in candidates {
             voxel = candidate
             let truncation = max(0.04, 3 * candidate)
-            volume = TSDFVolume(around: scaffold, voxelSize: candidate, truncation: truncation,
-                                radius: truncation + 2 * candidate, maxBlocks: maxBlocks)
-            if volume != nil { break }
+            let radius = truncation + 2 * candidate
+            guard var list = TSDFVolume.BlockList.around(scaffold, voxelSize: candidate, radius: radius,
+                                                         maxBlocks: maxBlocks)
+            else { continue }
+            let arkitBlocks = list.count
+            let limit = min(maxBlocks, arkitBlocks + maxBlocks / maxDepthBlockShare)
+            // Only cells outside ARKit's band add blocks; most-seen first, until the limit.
+            let fresh = seen.filter { !list.contains($0.center) }
+            for cell in fresh {
+                if !list.cover(cell.center, radius: radius, limit: limit) { break }
+            }
+            depthBlocks = list.count - arkitBlocks
+            volume = TSDFVolume(blocks: list.blocks, voxelSize: candidate, truncation: truncation)
+            break
         }
         guard let volume else { return nil }
 
@@ -88,6 +113,8 @@ enum FusedMeshBuilder {
         removeSmallPieces(&surface)
         guard surface.indices.count >= 300 else { return nil }
         let afterCleanup = surface.indices.count / 3
+        // Small holes (spots no depth frame saw well enough) get closed; the scan's outer edge stays open.
+        let filled = HoleFiller.fill(positions: surface.positions, indices: &surface.indices)
         matchWinding(&surface, to: scaffold)
 
         // Simplify: flat areas need far fewer triangles than the voxel grid makes.
@@ -114,14 +141,106 @@ enum FusedMeshBuilder {
         let size = voxel < 0.015 ? "1 cm" : (voxel < 0.025 ? "2 cm" : "3 cm")
         var note = "Detailed mesh from \(frameCount) depth frames at \(size), with ARKit's mesh filling what they "
             + "barely saw: \(mesh.triangleCount.formatted()) triangles (\(extracted.formatted()) before simplifying)."
+        if filled.holes > 0 {
+            note += " Closed \(filled.holes.formatted()) small holes."
+        }
         if voxel > requested {
             note += " The scanned area was too large for \(detail.title) detail, so a coarser grid was used."
         }
         let stats = ProcessingReport.Fusion(voxelSize: voxel, truncation: volume.truncation,
                                             blocks: volume.blocks.count, depthFrames: frameCount,
                                             priorNormalSign: sign, extractedTriangles: extracted,
-                                            afterCleanupTriangles: afterCleanup, finalTriangles: mesh.triangleCount)
+                                            afterCleanupTriangles: afterCleanup, finalTriangles: mesh.triangleCount,
+                                            depthBlocks: depthBlocks, supportCells: seen.count,
+                                            filledHoles: filled.holes, filledArea: filled.area)
         return Output(mesh: mesh, note: note, stats: stats)
+    }
+
+    // MARK: - Depth support
+
+    struct SupportCell {
+        let center: SIMD3<Float>
+        let frames: Int
+    }
+
+    /// Centers of the `supportCell` cells where at least `minSupportFrames` depth frames saw surface with
+    /// high confidence, most-seen first.
+    private static func depthSupport(frames: DepthFrameFile, corrections: [simd_float4x4]?) -> [SupportCell] {
+        let count = frames.count
+        guard count > 0 else { return [] }
+        let perFrame = UnsafeMutableBufferPointer<[Int64]>.allocate(capacity: count)
+        perFrame.initialize(repeating: [])
+        defer {
+            _ = perFrame.deinitialize()
+            perFrame.deallocate()
+        }
+        DispatchQueue.concurrentPerform(iterations: count) { i in
+            guard let map = frames.frame(i) else { return }
+            var pose = map.transform
+            if let corrections, i < corrections.count {
+                pose = corrections[i] * pose
+            }
+            perFrame[i] = supportKeys(of: map, pose: pose)
+        }
+        var votes: [Int64: Int32] = [:]
+        for i in 0..<count {
+            for key in perFrame[i] {
+                votes[key, default: 0] += 1
+            }
+        }
+        var cells: [SupportCell] = []
+        for (key, frameCount) in votes where Int(frameCount) >= minSupportFrames {
+            let c = cellCoordinates(key)
+            let corner = SIMD3<Float>(Float(c.x), Float(c.y), Float(c.z))
+            let center: SIMD3<Float> = (corner + 0.5) * supportCell
+            cells.append(SupportCell(center: center, frames: Int(frameCount)))
+        }
+        cells.sort { $0.frames > $1.frames }
+        return cells
+    }
+
+    /// The cells (keys) that one frame's high-confidence depth falls in, every second pixel.
+    private static func supportKeys(of map: DepthMap, pose: simd_float4x4) -> [Int64] {
+        var keys = Set<Int64>()
+        let inverseCell = 1 / supportCell
+        let width = map.width
+        let height = map.height
+        let fx = map.fx
+        let fy = map.fy
+        let cx = map.cx
+        let cy = map.cy
+        guard width > 0, height > 0, fx > 0, fy > 0, map.values.count >= width * height else { return [] }
+        map.values.withUnsafeBufferPointer { values in
+            for y in stride(from: 0, to: height, by: 2) {
+                let v = Float(y) + 0.5
+                for x in stride(from: 0, to: width, by: 2) {
+                    let sample = values[y * width + x]
+                    guard sample >> 14 >= 2 else { continue }
+                    let d = Float(sample & DepthMap.millimeterMask) * 0.001
+                    guard d > 0.1, d <= maxDepth else { continue }
+                    let u = Float(x) + 0.5
+                    let cameraX: Float = (u - cx) * d / fx
+                    let cameraY: Float = (cy - v) * d / fy
+                    let world = pose * SIMD4<Float>(cameraX, cameraY, -d, 1)
+                    let p = SIMD3<Float>(world.x, world.y, world.z)
+                    guard p.x.isFinite, p.y.isFinite, p.z.isFinite else { continue }
+                    keys.insert(TSDFVolume.key(TSDFVolume.cell(p, inverseCell)))
+                }
+            }
+        }
+        return Array(keys)
+    }
+
+    /// Inverse of `TSDFVolume.key` (21 bits per axis, two's complement).
+    private static func cellCoordinates(_ key: Int64) -> SIMD3<Int32> {
+        func axis(_ shift: Int) -> Int32 {
+            var value = (key >> Int64(shift)) & 0x1F_FFFF
+            if value >= 0x10_0000 {
+                value -= 0x20_0000
+            }
+            return Int32(value)
+        }
+        return SIMD3<Int32>(axis(42), axis(21), axis(0))
     }
 
     /// +1 when the mesh's vertex normals point into free space, −1 otherwise: for sampled vertices, does

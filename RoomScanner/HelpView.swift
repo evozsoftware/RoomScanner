@@ -23,8 +23,9 @@ struct HelpView: View {
                             + "and can leave double edges where tracking drifted.")
                     HelpRow("arrow.up.and.down.circle", "Coverage hint",
                             "After about 15 seconds the status card says when the ceiling or the floor is still "
-                            + "missing. Tilt the phone that way until the hint goes away: the tops of the walls are "
-                            + "only captured when the phone points up at them, which matters in tall rooms.")
+                            + "missing, or when you rarely look up (\"Look up more often\"). Tilt the phone that way "
+                            + "until the hint goes away: the tops of the walls and the upper corners are only "
+                            + "captured when the phone points up at them, which matters in tall rooms.")
                     HelpRow("exclamationmark.triangle", "Hard to scan",
                             "LiDAR sees little of black, shiny, or see-through things (dark chairs, chrome legs, "
                             + "mirrors, glass, blinds against a bright window) and nothing thinner than about 2 cm. "

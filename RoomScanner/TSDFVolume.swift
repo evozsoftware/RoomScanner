@@ -2,8 +2,9 @@ import Foundation
 import simd
 
 /// A truncated signed distance field (TSDF) in sparse blocks of 8×8×8 voxels, the core of the
-/// high-detail mesh. Blocks exist only in a band around ARKit's mesh, which bounds memory and keeps
-/// stray depth pixels floating in the air out of the model.
+/// high-detail mesh. Blocks exist only in a band around ARKit's mesh and around what several depth
+/// frames saw with high confidence (thin parts like chair legs that ARKit's mesh misses), which bounds
+/// memory and keeps stray depth pixels floating in the air out of the model.
 ///
 /// Voxel (i, j, k) has its center at ((i, j, k) + 0.5) · voxelSize. Distances are stored as a fraction
 /// of the truncation distance (positive = in front of the surface, toward the camera) and weights in
@@ -28,25 +29,40 @@ final class TSDFVolume: @unchecked Sendable {
 
     var blockSize: Float { voxelSize * Float(Self.side) }
 
-    /// Allocates the blocks within `radius` of the mesh's vertices and face centers. Nil when that
-    /// takes more than `maxBlocks` blocks (the caller can try a coarser voxel size).
-    init?(around mesh: CapturedMesh, voxelSize: Float, truncation: Float, radius: Float, maxBlocks: Int) {
-        let blockSize = voxelSize * Float(TSDFVolume.side)
-        let inverse = 1 / blockSize
-        var keys = Set<Int64>()
-        var list: [SIMD3<Int32>] = []
+    /// Block coordinates under construction: ARKit's mesh first, then what only depth frames saw.
+    struct BlockList {
+        let voxelSize: Float
+        private(set) var blocks: [SIMD3<Int32>] = []
+        private var keys = Set<Int64>()
 
-        func cover(_ p: SIMD3<Float>) -> Bool {
+        init(voxelSize: Float) {
+            self.voxelSize = voxelSize
+        }
+
+        var count: Int { blocks.count }
+
+        private var inverseBlockSize: Float { 1 / (voxelSize * Float(TSDFVolume.side)) }
+
+        /// Whether the block that contains `p` is in the list.
+        func contains(_ p: SIMD3<Float>) -> Bool {
+            keys.contains(TSDFVolume.key(TSDFVolume.cell(p, inverseBlockSize)))
+        }
+
+        /// Adds every block within `radius` of `p` (a box test). False once the list holds more than
+        /// `limit` blocks.
+        mutating func cover(_ p: SIMD3<Float>, radius: Float, limit: Int) -> Bool {
             guard p.x.isFinite, p.y.isFinite, p.z.isFinite else { return true }
-            let lo = TSDFVolume.cell(p - SIMD3<Float>(repeating: radius), inverse)
-            let hi = TSDFVolume.cell(p + SIMD3<Float>(repeating: radius), inverse)
+            let inverse = inverseBlockSize
+            let reach = SIMD3<Float>(repeating: radius)
+            let lo = TSDFVolume.cell(p - reach, inverse)
+            let hi = TSDFVolume.cell(p + reach, inverse)
             for z in lo.z...hi.z {
                 for y in lo.y...hi.y {
                     for x in lo.x...hi.x {
                         let c = SIMD3<Int32>(x, y, z)
                         if keys.insert(TSDFVolume.key(c)).inserted {
-                            list.append(c)
-                            if list.count > maxBlocks { return false }
+                            blocks.append(c)
+                            if blocks.count > limit { return false }
                         }
                     }
                 }
@@ -54,26 +70,34 @@ final class TSDFVolume: @unchecked Sendable {
             return true
         }
 
-        for v in mesh.vertices {
-            if !cover(v) { return nil }
+        /// The blocks within `radius` of the mesh's vertices and face centers. Nil when that takes more
+        /// than `maxBlocks` blocks (the caller can try a coarser voxel size).
+        static func around(_ mesh: CapturedMesh, voxelSize: Float, radius: Float, maxBlocks: Int) -> BlockList? {
+            var list = BlockList(voxelSize: voxelSize)
+            for v in mesh.vertices {
+                if !list.cover(v, radius: radius, limit: maxBlocks) { return nil }
+            }
+            let indices = mesh.indices
+            var f = 0
+            while f + 2 < indices.count {
+                let a = mesh.vertices[Int(indices[f])]
+                let b = mesh.vertices[Int(indices[f + 1])]
+                let c = mesh.vertices[Int(indices[f + 2])]
+                if !list.cover((a + b + c) / 3, radius: radius, limit: maxBlocks) { return nil }
+                f += 3
+            }
+            return list.count > 0 ? list : nil
         }
-        let indices = mesh.indices
-        var f = 0
-        while f + 2 < indices.count {
-            let a = mesh.vertices[Int(indices[f])]
-            let b = mesh.vertices[Int(indices[f + 1])]
-            let c = mesh.vertices[Int(indices[f + 2])]
-            if !cover((a + b + c) / 3) { return nil }
-            f += 3
-        }
-        guard !list.isEmpty else { return nil }
+    }
 
+    /// An empty volume (zero weight everywhere) over the given blocks.
+    init(blocks list: [SIMD3<Int32>], voxelSize: Float, truncation: Float) {
         var index: [Int64: Int32] = [:]
         index.reserveCapacity(list.count)
         for (i, c) in list.enumerated() {
             index[TSDFVolume.key(c)] = Int32(i)
         }
-        let voxelCount = list.count * TSDFVolume.voxelsPerBlock
+        let voxelCount = max(1, list.count * TSDFVolume.voxelsPerBlock)
         let distances = UnsafeMutableBufferPointer<Int16>.allocate(capacity: voxelCount)
         distances.initialize(repeating: 0)
         let weights = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: voxelCount)

@@ -121,11 +121,13 @@ enum ScanProcessor {
                     report("Building texture… \(Int(fraction * 100))%", fraction)
                 }
                 diagnostics.seconds["texture"] = CFAbsoluteTimeGetCurrent() - stepStart
-                let highRes = keyframes.filter { $0.imageWidth >= 3000 }.count
-                let source = highRes * 2 > keyframes.count ? "12 MP photos" : "video-frame photos"
+                let source = photoDescription(keyframes)
                 notes.append(mesh.hasTexture
                              ? "Texture from \(views.count) \(source)."
                              : "Colors from \(views.count) \(source); no texture could be built.")
+                if let advice = lookUpAdvice(keyframes) {
+                    notes.append(advice)
+                }
             }
         }
         mesh.processingNotes = notes
@@ -133,6 +135,31 @@ enum ScanProcessor {
         diagnostics.seconds["total"] = CFAbsoluteTimeGetCurrent() - started
         try? capture.writeProcessingReport(diagnostics)
         return mesh
+    }
+
+    /// "photos (4032×3024, 12 MP)": the most common photo size, so a scan with smaller stills than
+    /// expected is easy to spot.
+    private static func photoDescription(_ keyframes: [Keyframe]) -> String {
+        var counts: [Int: Int] = [:]
+        for keyframe in keyframes {
+            counts[keyframe.imageWidth * 100_000 + keyframe.imageHeight, default: 0] += 1
+        }
+        guard let common = counts.max(by: { $0.value < $1.value })?.key else { return "photos" }
+        let width = common / 100_000
+        let height = common % 100_000
+        let megapixels = Int((Double(width * height) / 1_000_000).rounded())
+        return "photos (\(width)×\(height), \(megapixels) MP)"
+    }
+
+    /// A tip when few photos look up (by more than 20°): high walls, upper corners and the ceiling then
+    /// end up missing or blurry.
+    private static func lookUpAdvice(_ keyframes: [Keyframe]) -> String? {
+        guard keyframes.count >= 20 else { return nil }
+        // The camera looks down −Z, so its view direction's height is −(third column).y.
+        let up = keyframes.filter { -$0.cameraTransform.columns.2.y > 0.34 }.count
+        guard up * 10 < keyframes.count else { return nil }
+        return "Only \(up) of \(keyframes.count) photos look up, so the tops of the walls, the upper corners and "
+            + "the ceiling may be missing or blurry. Next time, point the phone up at them now and then."
     }
 
     private static func alignmentNote(_ a: PoseRefiner.Alignment, keyframes: Int, depthFrames: Int) -> String {
