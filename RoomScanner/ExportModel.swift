@@ -30,4 +30,30 @@ final class ExportModel: ObservableObject {
             isExporting = false
         }
     }
+
+    /// Writes a debug package (DebugPackage) for troubleshooting the scan on a PC.
+    func exportDebugPackage(_ mesh: CapturedMesh, capture: CaptureFolder?, name: String?) {
+        guard !isExporting else { return }
+        isExporting = true
+        progress = 0
+        let info = DebugPackage.AppInfo.current()
+
+        Task {
+            do {
+                let url = try await Task.detached(priority: .userInitiated) { [weak self] in
+                    try DebugPackage.write(mesh: mesh, capture: capture, name: name, info: info) { value in
+                        Task { @MainActor in self?.progress = value }
+                    }
+                }.value
+                lastExport = url
+                if capture == nil || capture?.isComplete == false {
+                    notice = "This scan has no raw capture, so the debug package only contains the model "
+                        + "(no photos, depth maps, or camera positions)."
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isExporting = false
+        }
+    }
 }

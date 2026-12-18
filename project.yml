@@ -37,6 +37,7 @@ targets:
         CFBundleDisplayName: Room Scanner
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        RSBuildCommit: $(RS_BUILD_COMMIT)
         NSCameraUsageDescription: Room Scanner uses the camera and LiDAR sensor to capture a 3D mesh of your room.
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true

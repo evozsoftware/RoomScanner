@@ -13,12 +13,14 @@ enum MeshArchiveError: LocalizedError {
 /// Version 2 appends flags (u32) and, when bit 0 is set, vertexCount × RGB (u8, sRGB photo colors).
 /// Version 3 adds flag bit 1, the textured mesh: vertexCount, indexCount, atlasWidth, atlasHeight (u32),
 /// positions(3f), normals(3f), uvs(2f), indices(u32), faceClasses(u8). The atlas JPEG is stored next
-/// to the archive (see ScanStore). Versions 1 and 2 still load.
+/// to the archive (see ScanStore). Version 4 adds flag bit 2: after the textured mesh, the keyframe id
+/// (i32, −1 = no photo) of every textured face. Older versions still load.
 extension CapturedMesh {
     private static let magic: UInt32 = 0x3143_5352 // "RSC1"
-    private static let currentVersion: UInt32 = 3
+    private static let currentVersion: UInt32 = 4
     private static let photoColorsFlag: UInt32 = 1
     private static let texturedFlag: UInt32 = 2
+    private static let faceKeyframesFlag: UInt32 = 4
 
     func archived() -> Data {
         var data = Data()
@@ -50,6 +52,8 @@ extension CapturedMesh {
         var flags: UInt32 = 0
         if photo != nil { flags |= Self.photoColorsFlag }
         if textured != nil { flags |= Self.texturedFlag }
+        let faceKeyframes: [Int32] = textured.map { $0.faceKeyframes.count == $0.triangleCount ? $0.faceKeyframes : [] } ?? []
+        if !faceKeyframes.isEmpty { flags |= Self.faceKeyframesFlag }
         put(flags)
         if let photo {
             var rgb = [UInt8]()
@@ -76,6 +80,8 @@ extension CapturedMesh {
             }
             for i in textured.indices { put(i) }
             data.append(contentsOf: textured.faceClasses.map { UInt8($0.rawValue) })
+            // v4: the keyframe of every textured face
+            for k in faceKeyframes { put(k) }
         }
         return data
     }
@@ -196,6 +202,15 @@ extension CapturedMesh {
                 }
                 let texturedIndices = try triangleIndices(texturedIndexCount, below: texturedVertexCount)
                 let texturedClasses = try classes(texturedIndexCount / 3)
+                var faceKeyframes: [Int32] = []
+                if version >= 4, flags & Self.faceKeyframesFlag != 0 {
+                    let texturedFaceCount = texturedIndexCount / 3
+                    try need(texturedFaceCount * 4)
+                    faceKeyframes.reserveCapacity(texturedFaceCount)
+                    for _ in 0..<texturedFaceCount {
+                        try faceKeyframes.append(Int32(bitPattern: u32()))
+                    }
+                }
                 if let atlasJPEG, !atlasJPEG.isEmpty {
                     textured = TexturedMesh(
                         positions: positions,
@@ -205,7 +220,8 @@ extension CapturedMesh {
                         faceClasses: texturedClasses,
                         atlasWidth: atlasWidth,
                         atlasHeight: atlasHeight,
-                        atlasJPEG: atlasJPEG
+                        atlasJPEG: atlasJPEG,
+                        faceKeyframes: faceKeyframes
                     )
                 }
             }

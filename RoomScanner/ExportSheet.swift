@@ -5,6 +5,8 @@ struct ExportSheet: View {
     let mesh: CapturedMesh
     let colorMode: MeshColorMode
     let onExport: (ExportFormat, ExportDetail) -> Void
+    /// Makes a debug package instead (nil hides the option).
+    var onDebugPackage: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage("exportFormat") private var format: ExportFormat = .glb
@@ -48,6 +50,24 @@ struct ExportSheet: View {
                           + "Use Share after the export to send it to your PC.", systemImage: "folder")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+
+                if let onDebugPackage {
+                    Section {
+                        Button {
+                            onDebugPackage()
+                            dismiss()
+                        } label: {
+                            Label("Make debug package", systemImage: "ladybug")
+                        }
+                    } header: {
+                        Text("Troubleshooting")
+                    } footer: {
+                        Text("One zip for checking a scan on a PC: the model, ARKit's mesh, small copies of the "
+                             + "photos, depth maps, camera positions, and how the model was processed (about "
+                             + "50–150 MB). It shows your room, so only share it with people you trust. A scan "
+                             + "made by an older version gets the full details after Reprocess.")
+                    }
                 }
             }
             .navigationTitle("Export")

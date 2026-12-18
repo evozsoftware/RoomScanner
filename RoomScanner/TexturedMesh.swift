@@ -15,6 +15,9 @@ struct TexturedMesh: Sendable {
     let atlasWidth: Int
     let atlasHeight: Int
     let atlasJPEG: Data
+    /// The keyframe (its id in the capture manifest) every face's texture comes from, −1 for faces no
+    /// photo sees. Empty when unknown (simplified copies, scans saved by older versions).
+    var faceKeyframes: [Int32] = []
 
     var vertexCount: Int { positions.count }
     var triangleCount: Int { indices.count / 3 }

@@ -43,21 +43,28 @@ enum ScanProcessor {
 
     private static func run(scaffold: CapturedMesh, keyframes input: [Keyframe], capture: CaptureFolder,
                             options: ProcessingOptions, report: @escaping Report) -> CapturedMesh {
+        let started = CFAbsoluteTimeGetCurrent()
         var keyframes = input
         var notes: [String] = []
+        // For troubleshooting: what this run did, stored in the capture folder.
+        var diagnostics = ProcessingReport(options: options)
         let depthFrames = capture.depthFrames()
 
         // Align photos and depth frames to ARKit's mesh.
         var depthCorrections: [simd_float4x4]?
         if options.alignFrames, let target = PoseRefiner.Target(mesh: scaffold),
            !keyframes.isEmpty || depthFrames != nil {
+            let stepStart = CFAbsoluteTimeGetCurrent()
             report("Aligning photos and depth… 0%", 0)
             let alignment = PoseRefiner.align(keyframes: keyframes, depthFrames: depthFrames, target: target) { f in
                 report("Aligning photos and depth… \(Int(f * 100))%", f)
             }
+            diagnostics.alignment = ProcessingReport.makeAlignment(alignment, before: keyframes,
+                                                                   depthFrames: depthFrames)
             keyframes = alignment.keyframes
             depthCorrections = alignment.depthCorrections
             notes.append(alignmentNote(alignment, keyframes: keyframes.count, depthFrames: depthFrames?.count ?? 0))
+            diagnostics.seconds["align"] = CFAbsoluteTimeGetCurrent() - stepStart
         }
 
         // The mesh: ARKit's, or fused from the depth frames.
@@ -65,6 +72,7 @@ enum ScanProcessor {
         var fusedMesh = false
         if options.meshDetail.voxelSize != nil {
             if let depthFrames, depthFrames.count >= 10 {
+                let stepStart = CFAbsoluteTimeGetCurrent()
                 report("Building detailed mesh… 0%", 0)
                 let fused = FusedMeshBuilder.build(scaffold: scaffold, frames: depthFrames,
                                                    corrections: depthCorrections, detail: options.meshDetail) { f in
@@ -74,9 +82,11 @@ enum ScanProcessor {
                     mesh = fused.mesh
                     fusedMesh = true
                     notes.append(fused.note)
+                    diagnostics.fusion = fused.stats
                 } else {
                     notes.append("The detailed mesh could not be built, so ARKit's mesh is used.")
                 }
+                diagnostics.seconds["mesh"] = CFAbsoluteTimeGetCurrent() - stepStart
             } else {
                 notes.append("Too few depth frames for a detailed mesh, so ARKit's mesh is used.")
             }
@@ -91,17 +101,26 @@ enum ScanProcessor {
         } else {
             report("Loading photos…", nil)
             if let views = KeyframeSet(keyframes: keyframes) {
+                var stepStart = CFAbsoluteTimeGetCurrent()
                 report("Coloring from photos… 0%", 0)
                 let photo = PhotoColorizer.colorize(mesh, views: views) { fraction in
                     report("Coloring from photos… \(Int(fraction * 100))%", fraction)
                 }
                 mesh.photoColors = photo?.colors
+                if let gains = photo?.gains {
+                    diagnostics.gains = zip(views.keyframes, gains).map { keyframe, gain in
+                        ProcessingReport.Gain(id: keyframe.id, rgb: [gain.x, gain.y, gain.z])
+                    }
+                }
+                diagnostics.seconds["colors"] = CFAbsoluteTimeGetCurrent() - stepStart
 
+                stepStart = CFAbsoluteTimeGetCurrent()
                 report("Building texture… 0%", 0)
                 mesh.textured = TextureAtlasBuilder.build(mesh, views: views, vertexColors: photo?.colors,
                                                           gains: photo?.gains ?? []) { fraction in
                     report("Building texture… \(Int(fraction * 100))%", fraction)
                 }
+                diagnostics.seconds["texture"] = CFAbsoluteTimeGetCurrent() - stepStart
                 let highRes = keyframes.filter { $0.imageWidth >= 3000 }.count
                 let source = highRes * 2 > keyframes.count ? "12 MP photos" : "video-frame photos"
                 notes.append(mesh.hasTexture
@@ -110,6 +129,9 @@ enum ScanProcessor {
             }
         }
         mesh.processingNotes = notes
+        diagnostics.notes = notes
+        diagnostics.seconds["total"] = CFAbsoluteTimeGetCurrent() - started
+        try? capture.writeProcessingReport(diagnostics)
         return mesh
     }
 

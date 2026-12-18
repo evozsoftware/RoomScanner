@@ -248,6 +248,7 @@ enum TextureAtlasBuilder {
         var outUVs: [SIMD2<Float>] = []
         var outIndices: [UInt32] = []
         var outClasses: [SurfaceType] = []
+        var outKeyframes: [Int32] = []
         // For seam leveling: chart (−1 = palette) and position id of every output vertex,
         // atlas rect and output triangles of every chart.
         var outChart: [Int32] = []
@@ -262,6 +263,7 @@ enum TextureAtlasBuilder {
         outWelded.reserveCapacity(reserve)
         outIndices.reserveCapacity(indices.count)
         outClasses.reserveCapacity(faceCount)
+        outKeyframes.reserveCapacity(faceCount)
         chartRects.reserveCapacity(charts.count)
         chartTriangles.reserveCapacity(charts.count)
         var stamp = [Int32](repeating: -1, count: vertexCount)
@@ -273,6 +275,7 @@ enum TextureAtlasBuilder {
             let ox = Float(origins[i].x) + g
             let oy = Float(origins[i].y) + g
             let firstTriangle = outIndices.count / 3
+            let keyframeID = Int32(views.keyframes[chart.keyframe].id)
             for t in chart.faceStart..<chart.faceEnd {
                 let f = Int(chartFaces[t])
                 for corner in 0..<3 {
@@ -291,6 +294,7 @@ enum TextureAtlasBuilder {
                     outIndices.append(remap[v])
                 }
                 outClasses.append(mesh.faceClasses[f])
+                outKeyframes.append(keyframeID)
             }
             chartTriangles.append(firstTriangle..<(outIndices.count / 3))
             let rect = rectSize(items[i], scale: scale)
@@ -319,6 +323,7 @@ enum TextureAtlasBuilder {
                     outIndices.append(remap[v])
                 }
                 outClasses.append(mesh.faceClasses[entry.face])
+                outKeyframes.append(-1)
             }
         }
         progress(0.82)
@@ -340,7 +345,8 @@ enum TextureAtlasBuilder {
             faceClasses: outClasses,
             atlasWidth: atlasSize,
             atlasHeight: atlasSize,
-            atlasJPEG: jpeg
+            atlasJPEG: jpeg,
+            faceKeyframes: outKeyframes
         )
     }
 

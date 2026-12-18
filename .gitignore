@@ -6,3 +6,5 @@ Payload/
 *.ipa
 .DS_Store
 xcuserdata/
+# Debug packages and renders: photos of the owner's home, never commit them.
+debug/

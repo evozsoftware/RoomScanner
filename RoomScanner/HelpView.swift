@@ -103,6 +103,12 @@ struct HelpView: View {
                     HelpRow("folder", "Where files go",
                             "Files › On My iPhone › Room Scanner › Scans, and the Library screen. "
                             + "Use Share to send them to your PC.")
+                    HelpRow("ladybug", "Debug package",
+                            "Export › Make debug package writes one zip for troubleshooting a scan on a PC: the "
+                            + "model, ARKit's mesh, small copies of the photos, depth maps, camera positions, and "
+                            + "how the model was processed. It shows your room, so only share it with people you "
+                            + "trust. Copy it to the PC with Share (e.g. to a cloud drive) or over USB with "
+                            + "iTunes / Apple Devices › Files › Room Scanner.")
                 }
 
                 Section("Floor plan (RoomPlan)") {
@@ -136,6 +142,16 @@ struct HelpView: View {
                     HelpRow("archivebox", "Raw capture",
                             "Scans saved with their raw capture show its size. Press and hold a scan to delete the "
                             + "raw capture and free space; the scan itself stays.")
+                }
+
+                Section {
+                    Text(DebugPackage.AppInfo.current().summary)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("About")
+                } footer: {
+                    Text("Tell this build number when you report a problem, so it's clear which version made the scan.")
                 }
             }
             .navigationTitle("How it works")

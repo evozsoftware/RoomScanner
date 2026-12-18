@@ -162,9 +162,13 @@ struct ResultView: View {
             }
         }
         .sheet(isPresented: $showExport) {
-            ExportSheet(mesh: mesh, colorMode: options.colorMode) { format, detail in
-                exporter.export(mesh, format: format, colorMode: options.colorMode, detail: detail)
-            }
+            ExportSheet(mesh: mesh, colorMode: options.colorMode,
+                        onExport: { format, detail in
+                            exporter.export(mesh, format: format, colorMode: options.colorMode, detail: detail)
+                        },
+                        onDebugPackage: {
+                            exporter.exportDebugPackage(mesh, capture: capture, name: savedScan?.name)
+                        })
         }
         .sheet(isPresented: $showReprocess) {
             ReprocessSheet { processingOptions in

@@ -171,4 +171,19 @@ struct DepthFrameFile: Sendable {
         guard let x = reader.f32(), let y = reader.f32(), let z = reader.f32() else { return nil }
         return SIMD3<Float>(x, y, z)
     }
+
+    /// Timestamp and camera-to-world of frame i, read from its record header without decoding the depth.
+    func header(_ i: Int) -> (timestamp: Double, transform: simd_float4x4)? {
+        guard i >= 0, i < offsets.count else { return nil }
+        var reader = BinaryReader(data: data, offset: offsets[i] + 8)
+        guard let timestamp = reader.f64() else { return nil }
+        var floats: [Float] = []
+        floats.reserveCapacity(16)
+        for _ in 0..<16 {
+            guard let value = reader.f32() else { return nil }
+            floats.append(value)
+        }
+        guard let transform = simd_float4x4(floats: floats) else { return nil }
+        return (timestamp, transform)
+    }
 }

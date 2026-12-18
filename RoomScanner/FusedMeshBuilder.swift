@@ -9,6 +9,8 @@ enum FusedMeshBuilder {
         let mesh: CapturedMesh
         /// One line for the processing summary.
         let note: String
+        /// Numbers for the processing report (debug packages).
+        let stats: ProcessingReport.Fusion
     }
 
     /// Blocks are capped at about 100 MB of voxels; a larger area falls back to a coarser voxel size.
@@ -47,7 +49,8 @@ enum FusedMeshBuilder {
         let cameras = stride(from: 0, to: frames.count, by: max(1, frames.count / 300)).compactMap {
             frames.position($0)
         }
-        volume.addPrior(from: scaffold, normalSign: normalSign(of: scaffold, cameras: cameras), weight: priorWeight)
+        let sign = normalSign(of: scaffold, cameras: cameras)
+        volume.addPrior(from: scaffold, normalSign: sign, weight: priorWeight)
         progress(0.05)
 
         // Integrate in batches: decode a batch in parallel, then fuse it into all blocks in parallel.
@@ -84,6 +87,7 @@ enum FusedMeshBuilder {
 
         removeSmallPieces(&surface)
         guard surface.indices.count >= 300 else { return nil }
+        let afterCleanup = surface.indices.count / 3
         matchWinding(&surface, to: scaffold)
 
         // Simplify: flat areas need far fewer triangles than the voxel grid makes.
@@ -113,7 +117,11 @@ enum FusedMeshBuilder {
         if voxel > requested {
             note += " The scanned area was too large for \(detail.title) detail, so a coarser grid was used."
         }
-        return Output(mesh: mesh, note: note)
+        let stats = ProcessingReport.Fusion(voxelSize: voxel, truncation: volume.truncation,
+                                            blocks: volume.blocks.count, depthFrames: frameCount,
+                                            priorNormalSign: sign, extractedTriangles: extracted,
+                                            afterCleanupTriangles: afterCleanup, finalTriangles: mesh.triangleCount)
+        return Output(mesh: mesh, note: note, stats: stats)
     }
 
     /// +1 when the mesh's vertex normals point into free space, −1 otherwise: for sampled vertices, does

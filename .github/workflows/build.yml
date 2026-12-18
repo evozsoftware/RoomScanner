@@ -38,6 +38,7 @@ jobs:
           xcodebuild -scheme RoomScanner -sdk iphoneos -configuration Release \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            RS_BUILD_COMMIT="${GITHUB_SHA::7}" \
             build | tee xcodebuild.log | grep -E "error:|warning: .*Sendable|BUILD (SUCCEEDED|FAILED)" || true
           # The grep above must not fail the step, so check the result explicitly: a failed build
           # can still leave a partial .app folder behind.
