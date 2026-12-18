@@ -29,6 +29,12 @@ Personal iOS LiDAR room-scanning app. It won't be published, only installed on t
 - `TexturedMesh` UVs use the glTF convention (origin top-left, v down) and go unchanged to glTF and SceneKit. OBJ `vt` and ModelIO/USDZ get `1 − v`.
 - Keep files focused: one responsibility per file (see README table).
 
+## Debugging scans (do this before guessing from screenshots)
+- The owner makes a debug package in the app (Export › Make debug package; Reprocess first if the scan came from an older build) and copies the zip to `E:\IOS\debug\`. That folder is git-ignored: it holds photos of the owner's home, so never commit it, upload it, or put it in CI.
+- `python tools/scandebug.py info <zip>` prints the build, settings, timings, alignment, fusion, photo and texture numbers, and warnings. `render <zip>` (modes texture, plain, photo, surface, patches, arkit; views plan, iso1–4, wall1–4), `photo <zip> <ids>` (photo vs. the model from its camera, depth, texture use) and `path <zip>` write PNGs to `debug/out/<package>/`: look at them with Read. `selftest` checks the tool. Pure Python + Pillow (no numpy on this PC).
+- Keep the tool in sync with the app: `parse_archive` mirrors `MeshArchive`, keyframes come from `capture.json`, aligned poses and stage numbers from `processing.json` (`ProcessingReport`, written by every processing run). New processing numbers go into `ProcessingReport`; new files into `DebugPackage` and the tool.
+- Help › About shows the app's git commit (`RSBuildCommit`, set by CI), so ask for it when it's unclear which build made a scan.
+
 ## Built so far
 - Scan → result preview → export OBJ / PLY / GLB / USDZ (Documents/Scans)
 - Library: `ScanStore` saves scans to Application Support/ScanLibrary/<uuid>/{scan.json, mesh.bin, atlas.jpg}; rename/delete scans and exported files (OBJ folders and zips included)
@@ -42,6 +48,7 @@ Personal iOS LiDAR room-scanning app. It won't be published, only installed on t
 - Own processing engine: `PoseRefiner` (ICP alignment of photos and depth frames to ARKit's mesh), High/Fine mesh detail via TSDF fusion + Surface Nets (`FusedMeshBuilder`), processing summary, Reprocess from the raw capture
 - Object mode: Apple Object Capture + on-device photogrammetry → USDZ in Documents/Scans, Quick Look in the Library
 - Scan quality pass: fusion seeded with ARKit's mesh as a weak prior (`TSDFVolume.addPrior`, no holes where depth is thin; depth to 5 m); `PhotoConsistency` drops photos that disagree about a spot's color (texture candidates and vertex colors, 4 views per vertex); texture seams cost more where photos disagree; views with an object outline next to a corner (`KeyframeSet.nearDepthEdge`) score less; exposure gains skip pairs that differ > 2.7×; live coverage hint (no ceiling / no floor after 15 s → tilt up / down)
+- Debugging: debug package export (`DebugPackage`: report, model, ARKit mesh, 1024 px photos, depth maps, camera path, processing report), `processing.json` per processing run, per-face keyframe ids in the textured mesh (`MeshArchive` v4), build commit in Help › About, `tools/scandebug.py` (info, render, photo, path) for the PC
 
 ## Planned features (keep the design open for them)
 - None queued. Ask the owner what's next.

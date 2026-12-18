@@ -18,6 +18,7 @@ A personal iOS app for LiDAR 3D room scanning (iPhone Pro, iOS 17+). The app is 
 - **Measure:** in the result view (also for saved scans) turn on **Measure** and tap two points on the scan. It shows the straight-line distance plus the horizontal distance and the height difference. A third tap starts a new measurement. The points sit on the LiDAR mesh, so expect about 1–2 cm of error.
 - **Floor plan (Apple RoomPlan):** a second capture mode. RoomPlan finds walls, doors, windows, and furniture; the app draws a top-view floor plan with wall lengths and lists the floor area, ceiling height, and every size (walls, doors, windows, furniture). Export the 3D model (USDZ), the plan as an image (PNG), and all data (JSON).
 - **Object (Apple Object Capture):** a third capture mode for one object: detect it, fit the box, circle it (up to three passes, or flip it), then Apple's on-device photogrammetry builds a textured USDZ in `Documents/Scans`. It opens in Quick Look (3D and AR).
+- **Debug package:** Export › **Make debug package** writes `RoomScan-<date>-debug.zip` for troubleshooting a scan on a PC (see [Debugging a scan](#debugging-a-scan)). Every processing run also records what it did (`processing.json` in the raw capture: timings, per-photo alignment, fusion numbers, exposure gains), and **Help › About** shows the build (git commit) of the app.
 - Library (books icon on the scan screen): save scans (photo colors and texture included, optionally the raw capture) to reopen later, rename or delete them, delete a raw capture to free space, view USDZ files in Quick Look, and share, rename or delete exported files
 
 ## Installing on your iPhone from Windows
@@ -71,6 +72,27 @@ In the other modes:
 - `.usdz`: opens in Quick Look on iOS/macOS. Only offered when the device supports it.
 
 Find them in **Files › On My iPhone › Room Scanner › Scans**, or use the Share button after export. The Library lists exported files, OBJ folders and zips.
+
+## Debugging a scan
+
+When a scan looks wrong, the debug package lets the problem be looked at on a PC instead of guessed from screenshots.
+
+1. In the app open the scan (right after scanning, or from the Library). If it was made by an older version, tap **Reprocess** first, so the package gets the alignment and texture details.
+2. **Export › Make debug package.** It contains the model (`mesh.bin` + `atlas.jpg`), ARKit's mesh, small copies of all photos, their depth maps, every camera position, and the processing report: usually 50–150 MB. It shows your room, so only share it with people you trust.
+3. Copy the zip to the PC into `E:\IOS\debug\` (the folder is git-ignored, so it never ends up in the public repo):
+   - over USB: **iTunes** › the phone icon › **File Sharing** › **Room Scanner** › `Scans` folder › **Save** (or the **Apple Devices** app › **Files**), or
+   - from the phone: **Files › On My iPhone › Room Scanner › Scans**, press and hold the zip › **Share**, e.g. to OneDrive or Google Drive, then download it on the PC.
+4. Look into it with `tools/scandebug.py` (Python 3 + Pillow, no other packages):
+
+```
+python tools/scandebug.py info   debug/RoomScan-<date>-debug.zip            # numbers, timings, warnings
+python tools/scandebug.py render debug/RoomScan-<date>-debug.zip            # dollhouse, plan, walls: texture + geometry
+python tools/scandebug.py render debug/... --mode patches,arkit --views iso  # which photo textured what; ARKit's own mesh
+python tools/scandebug.py photo  debug/RoomScan-<date>-debug.zip 12 40      # one photo against the model seen from its camera
+python tools/scandebug.py path   debug/RoomScan-<date>-debug.zip            # where you walked and where every photo was taken
+```
+
+Images go to `debug/out/<package>/`. Render modes: `texture`, `plain` (shaded geometry, shows holes and steps without the photo's help), `photo` (vertex colors), `surface` (ARKit's surface types), `patches` (one color per photo), `arkit` (ARKit's mesh before our processing). Magenta means nothing there. `python tools/scandebug.py selftest` checks the tool on a synthetic room.
 
 ## Development
 
@@ -128,8 +150,10 @@ Source layout (`RoomScanner/`):
 | `MeshSimplifier.swift` | Quadric-error half-edge collapse simplification for the scan and the textured mesh |
 | `TexturedExports.swift` | Textured OBJ + MTL + JPG (folder and zip) and textured USDZ |
 | `GLBWriter.swift` | GLB (glTF 2.0 binary) writers, vertex colors or textured |
-| `ExportModel.swift` | Runs exports in the background, publishes progress |
-| `MeshArchive.swift` | Binary save format for library scans (v2 adds photo colors, v3 the textured mesh; older versions still load) |
+| `ExportModel.swift` | Runs exports (and debug packages) in the background, publishes progress |
+| `DebugPackage.swift` | Debug package zip: report, model, ARKit mesh, photos, depth maps, cameras, processing report; app build info |
+| `ProcessingReport.swift` | What a processing run did (processing.json in the capture): timings, alignment per photo, fusion, gains |
+| `MeshArchive.swift` | Binary save format for library scans (v2 adds photo colors, v3 the textured mesh, v4 each textured face's keyframe; older versions still load) |
 | `ScanStore.swift` | Saved-scan library + exported file list |
 | `LibraryView.swift` | Library screen |
 | `FloorPlanCapture.swift` | RoomPlan capture view controller and session state |
