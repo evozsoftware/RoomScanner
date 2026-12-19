@@ -22,6 +22,13 @@ struct KeyframeCamera: Sendable {
     let depthHeight: Int
     /// Start of this keyframe's depth map in the shared depth buffer.
     let depthOffset: Int
+    /// Start of this keyframe's warp grid in the set's warp buffer (`PhotoWarp`, from photo alignment), or
+    /// −1 when its photo isn't warped.
+    let warpStart: Int
+    let warpColumns: Int
+    let warpRows: Int
+    /// Grid units per full-resolution pixel (1 / cell size).
+    let warpScale: SIMD2<Float>
 }
 
 /// Keyframes prepared for projection: cameras, world-space frustum planes and all depth maps in one
@@ -39,6 +46,9 @@ final class KeyframeSet: @unchecked Sendable {
     private let depthStore: DepthStore
     /// Meters, 0 where there is no depth (`depthStore`'s buffer).
     private let depthValues: UnsafeMutableBufferPointer<Float>
+    /// The warp grids of all warped photos (full-resolution pixels), see `KeyframeCamera.warpStart`.
+    private let warpStore: WarpStore
+    private let warpValues: UnsafeMutableBufferPointer<SIMD2<Float>>
 
     var count: Int { cameras.count }
 
@@ -79,22 +89,42 @@ final class KeyframeSet: @unchecked Sendable {
         self.planes = planes
         self.depthStore = DepthStore(buffer)
         self.depthValues = buffer
+        let warps = WarpStore(count: 0)
+        self.warpStore = warps
+        self.warpValues = warps.values
     }
 
-    /// The same keyframes at new poses (photo alignment): `moved` must be this set's keyframes in the
-    /// same order, only with other camera and depth transforms. The depth maps are shared, not reloaded.
-    func moved(to moved: [Keyframe]) -> KeyframeSet {
-        KeyframeSet(moving: self, to: moved)
+    /// The same keyframes at new poses, their photos optionally warped (photo alignment): `moved` must be
+    /// this set's keyframes in the same order, only with other camera and depth transforms, and `warps`
+    /// empty or one per keyframe. The depth maps are shared, not reloaded.
+    func moved(to moved: [Keyframe], warps: [PhotoWarp?] = []) -> KeyframeSet {
+        KeyframeSet(moving: self, to: moved, warps: warps)
     }
 
-    private init(moving other: KeyframeSet, to moved: [Keyframe]) {
+    private init(moving other: KeyframeSet, to moved: [Keyframe], warps: [PhotoWarp?]) {
         precondition(moved.count == other.keyframes.count, "moved(to:) needs one keyframe per keyframe")
+        precondition(warps.isEmpty || warps.count == moved.count, "moved(to:warps:) needs one warp per keyframe")
+        var total = 0
+        for warp in warps {
+            total += warp?.offsets.count ?? 0
+        }
+        let store = WarpStore(count: total)
         var cameras: [KeyframeCamera] = []
         var planes: [SIMD4<Float>] = []
         cameras.reserveCapacity(moved.count)
         planes.reserveCapacity(moved.count * 6)
+        var start = 0
         for (i, keyframe) in moved.enumerated() {
-            let camera = KeyframeSet.makeCamera(keyframe, depthOffset: other.cameras[i].depthOffset)
+            var placed: (start: Int, warp: PhotoWarp)?
+            if !warps.isEmpty, let warp = warps[i], warp.columns >= 2, warp.rows >= 2,
+               warp.offsets.count == warp.columns * warp.rows, warp.cellWidth > 0, warp.cellHeight > 0 {
+                for (j, offset) in warp.offsets.enumerated() {
+                    store.values[start + j] = offset
+                }
+                placed = (start, warp)
+                start += warp.offsets.count
+            }
+            let camera = KeyframeSet.makeCamera(keyframe, depthOffset: other.cameras[i].depthOffset, warp: placed)
             cameras.append(camera)
             planes.append(contentsOf: KeyframeSet.frustumPlanes(transform: keyframe.cameraTransform, camera: camera))
         }
@@ -103,6 +133,8 @@ final class KeyframeSet: @unchecked Sendable {
         self.planes = planes
         self.depthStore = other.depthStore
         self.depthValues = other.depthValues
+        self.warpStore = store
+        self.warpValues = store.values
     }
 
     // MARK: - Queries
@@ -120,15 +152,22 @@ final class KeyframeSet: @unchecked Sendable {
         return true
     }
 
-    /// Projects a world point into keyframe k's photo. Returns (u, v) in full-resolution pixels and
-    /// z = distance along the view axis, or nil if it is outside the near/far range.
+    /// Projects a world point into keyframe k's photo. Returns (u, v) in full-resolution pixels (moved by
+    /// the photo's warp, if photo alignment gave it one) and z = distance along the view axis, or nil if it
+    /// is outside the near/far range.
     @inline(__always)
     func project(_ p: SIMD3<Float>, view k: Int) -> SIMD3<Float>? {
         let cam = cameras[k]
         let c = cam.worldToCamera * SIMD4<Float>(p.x, p.y, p.z, 1)
         let z = -c.z
         guard z > Self.near, z < Self.far else { return nil }
-        return SIMD3<Float>(cam.fx * c.x / z + cam.cx, cam.cy - cam.fy * c.y / z, z)
+        let u = cam.fx * c.x / z + cam.cx
+        let v = cam.cy - cam.fy * c.y / z
+        guard cam.warpStart >= 0, let grid = warpValues.baseAddress else { return SIMD3<Float>(u, v, z) }
+        let cell = PhotoWarp.locate(gridX: u * cam.warpScale.x, gridY: v * cam.warpScale.y,
+                                    columns: cam.warpColumns, rows: cam.warpRows)
+        let offset = PhotoWarp.interpolate(UnsafePointer(grid + cam.warpStart), columns: cam.warpColumns, cell: cell)
+        return SIMD3<Float>(u + offset.x, v + offset.y, z)
     }
 
     /// The LiDAR depth where p lands in keyframe k's depth map (nearest sample, clamped to the map's
@@ -213,10 +252,15 @@ final class KeyframeSet: @unchecked Sendable {
 
     // MARK: - Setup
 
-    private static func makeCamera(_ keyframe: Keyframe, depthOffset: Int) -> KeyframeCamera {
+    private static func makeCamera(_ keyframe: Keyframe, depthOffset: Int,
+                                   warp: (start: Int, warp: PhotoWarp)? = nil) -> KeyframeCamera {
         let k = keyframe.intrinsics
         let t = keyframe.cameraTransform
         let d = keyframe.depthIntrinsics
+        var warpScale = SIMD2<Float>(0, 0)
+        if let warp {
+            warpScale = SIMD2<Float>(1 / warp.warp.cellWidth, 1 / warp.warp.cellHeight)
+        }
         return KeyframeCamera(
             worldToCamera: t.inverse,
             position: SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z),
@@ -233,7 +277,11 @@ final class KeyframeSet: @unchecked Sendable {
             depthCy: d.w,
             depthWidth: keyframe.depthWidth,
             depthHeight: keyframe.depthHeight,
-            depthOffset: depthOffset
+            depthOffset: depthOffset,
+            warpStart: warp?.start ?? -1,
+            warpColumns: warp?.warp.columns ?? 0,
+            warpRows: warp?.warp.rows ?? 0,
+            warpScale: warpScale
         )
     }
 
@@ -267,6 +315,20 @@ private final class DepthStore: @unchecked Sendable {
 
     init(_ values: UnsafeMutableBufferPointer<Float>) {
         self.values = values
+    }
+
+    deinit {
+        values.deallocate()
+    }
+}
+
+/// Owns the warp grids of a keyframe set (`PhotoWarp` offsets, full-resolution pixels).
+private final class WarpStore: @unchecked Sendable {
+    let values: UnsafeMutableBufferPointer<SIMD2<Float>>
+
+    init(count: Int) {
+        values = UnsafeMutableBufferPointer<SIMD2<Float>>.allocate(capacity: max(1, count))
+        values.initialize(repeating: .zero)
     }
 
     deinit {

@@ -23,8 +23,16 @@ import simd
 ///    per pixel of the level.
 /// 4. A photo that would move implausibly far, or that agrees worse with the others afterward, keeps its
 ///    depth-aligned pose.
+/// 5. Bending: a pose moves a photo only as a whole, and what is left differs across the photo (a door frame
+///    or a cable channel stands out of the model's flat wall and every photo sees it from another side;
+///    lenses bend lines a little toward the corners). So every photo also gets a grid of small offsets
+///    (`PhotoWarp`, 20 × 16 points over the photo, bilinear in between), fitted the same way with the poses
+///    fixed, pulled toward no offset and toward smooth changes between neighbors. A photo whose grid would
+///    move too far, or that agrees worse afterward, stays unbent. As in the paper, this lines up what the
+///    rigid poses can't.
 ///
-/// The depth camera of every keyframe moves with its photo (`Keyframe.corrected(by:)`).
+/// The depth camera of every keyframe moves with its photo (`Keyframe.corrected(by:)`); the warp only moves
+/// where the photo is sampled (`KeyframeSet.project`).
 enum PhotoAligner {
     /// Longer side of the working photos (level 0); every further level halves it.
     static let workingSize = 640
@@ -70,6 +78,20 @@ enum PhotoAligner {
     static let worseTolerance: Float = 0.25
     /// Faces per block when sampling the surface.
     static let blockFaces = 4096
+    /// Warp grid points across and down every photo (on the working image) …
+    static let warpColumns = 20
+    static let warpRows = 16
+    static let warpCount = warpColumns * warpRows
+    /// … fitted in these rounds at these levels, after the poses.
+    static let warpRounds = [4, 4]
+    static let warpLevels = [1, 0]
+    /// How far grid points are expected to move, and to differ from their neighbors (working-image pixels).
+    static let warpSigma: Float = 4
+    static let warpSmoothness: Float = 1.5
+    /// A grid point moves at most this much per round (working-image pixels) …
+    static let maxWarpStep: Float = 2
+    /// … and in all; a photo whose grid would move more stays unbent.
+    static let maxWarp: Float = 12
 
     struct Result: Sendable {
         /// The keyframes at their new poses (same order, sharing the depth maps).
@@ -84,9 +106,19 @@ enum PhotoAligner {
         let points: Int
         let observations: Int
         /// Root mean square difference (gray levels, 0–255) between each photo and the other photos' mean at
-        /// its points, before and after.
+        /// its points: before, after the poses alone, and at the end (poses and warps).
         let errorBefore: Float
+        let errorRigid: Float
         let errorAfter: Float
+        /// Per keyframe: its warp grid (full-resolution pixels), nil for a photo that stays unbent.
+        let warps: [PhotoWarp?]
+        /// Photos with a warp, and photos whose warp was dropped (it would move too far, or fit worse).
+        let warped: Int
+        let unbent: Int
+
+        /// Median and largest over the warped photos of their largest offset (full-resolution pixels).
+        var medianWarp: Float { Self.median(warps.compactMap { $0?.largestOffset }) }
+        var largestWarp: Float { warps.compactMap { $0?.largestOffset }.max() ?? 0 }
 
         /// Median over the photos that moved (meters, radians).
         var medianShift: Float { Self.median(shifts.filter { $0 > 0 }) }
@@ -141,7 +173,7 @@ enum PhotoAligner {
                 }
                 solver.normalizeGains()
                 done += 1
-                progress(0.45 + 0.5 * Double(done) / Double(totalRounds))
+                progress(0.45 + 0.35 * Double(done) / Double(totalRounds))
                 // Settled: nothing moves by more than a third of a millimeter or 0.005°.
                 if largestShift < 0.0003 && largestAngle < 0.0001 { break }
             }
@@ -171,6 +203,61 @@ enum PhotoAligner {
             last = solver.statistics()
         }
 
+        // Bend: a grid of offsets per photo takes up what the poses can't (rounds per level, coarser first).
+        let rigid = last
+        let totalWarpRounds = warpRounds.reduce(0, +)
+        var warpDone = 0
+        for (index, roundCount) in warpRounds.enumerated() {
+            let level = min(warpLevels[index], levelCount - 1)
+            solver.select(level: level)
+            for _ in 0..<roundCount {
+                solver.measure(level: level)
+                let steps = solver.warpSteps(level: level)
+                var largestStep: Float = 0
+                for k in 0..<viewCount {
+                    guard let step = steps[k] else { continue }
+                    solver.setWarp(k, step.offsets)
+                    solver.gains[k] = step.gain
+                    largestStep = max(largestStep, step.largest)
+                }
+                solver.normalizeGains()
+                warpDone += 1
+                progress(0.8 + 0.18 * Double(warpDone) / Double(totalWarpRounds))
+                // Settled: no grid point moves by more than a twentieth of a pixel.
+                if largestStep < 0.05 { break }
+            }
+        }
+        solver.select(level: 0)
+        solver.measure(level: 0)
+        let bent = solver.statistics()
+        var unbent = 0
+        for k in 0..<viewCount {
+            let largest = solver.largestWarp(k)
+            guard largest > 0 else { continue }
+            var worse = false
+            if let b = rigid[k].rms, let a = bent[k].rms {
+                worse = a > b + worseTolerance
+            }
+            if largest > maxWarp || worse {
+                solver.clearWarp(k)
+                unbent += 1
+            }
+        }
+        last = bent
+        if unbent > 0 {
+            solver.select(level: 0)
+            solver.measure(level: 0)
+            last = solver.statistics()
+        }
+
+        var warps = [PhotoWarp?](repeating: nil, count: viewCount)
+        var warped = 0
+        for k in 0..<viewCount {
+            guard let pyramid = pyramids[k], solver.largestWarp(k) > 0 else { continue }
+            warps[k] = solver.photoWarp(k, pyramid: pyramid)
+            warped += 1
+        }
+
         var keyframes = views.keyframes
         var shifts = [Float](repeating: 0, count: viewCount)
         var angles = [Float](repeating: 0, count: viewCount)
@@ -184,9 +271,11 @@ enum PhotoAligner {
             moved += 1
         }
         progress(1)
-        return Result(views: views.moved(to: keyframes), shifts: shifts, angles: angles, moved: moved,
-                      reverted: reverted, points: samples.points.count, observations: samples.obsPoint.count,
-                      errorBefore: ViewStatistics.overall(before), errorAfter: ViewStatistics.overall(last))
+        return Result(views: views.moved(to: keyframes, warps: warps), shifts: shifts, angles: angles,
+                      moved: moved, reverted: reverted, points: samples.points.count,
+                      observations: samples.obsPoint.count, errorBefore: ViewStatistics.overall(before),
+                      errorRigid: ViewStatistics.overall(rigid), errorAfter: ViewStatistics.overall(last),
+                      warps: warps, warped: warped, unbent: unbent)
     }
 
     // MARK: - Photos
@@ -443,57 +532,92 @@ enum PhotoAligner {
 
     // MARK: - Projection
 
-    /// A photo's camera at one pyramid level: pose, axes in world space and intrinsics in level pixels.
+    /// A photo's camera at one pyramid level: pose, axes in world space, intrinsics, and its warp grid.
     private struct LevelCamera {
         let worldToCamera: simd_float4x4
         let position: SIMD3<Float>
         let right: SIMD3<Float>
         let up: SIMD3<Float>
         let back: SIMD3<Float>
+        /// Focal lengths at this level (level pixels).
         let fx: Float
         let fy: Float
-        let cx: Float
-        let cy: Float
+        /// Intrinsics on the working image (level 0), where the warp grid lives.
+        let fx0: Float
+        let fy0: Float
+        let cx0: Float
+        let cy0: Float
+        /// Level pixels per working-image pixel (1, ½, ¼).
+        let toLevel: Float
         let width: Int
         let height: Int
+        /// The photo's warp grid (working-image pixels) and grid units per working-image pixel.
+        let warp: UnsafePointer<SIMD2<Float>>
+        let warpScale: SIMD2<Float>
 
-        init(pose: simd_float4x4, intrinsics k: simd_float3x3, scale: SIMD2<Float>, width: Int, height: Int) {
+        init(pose: simd_float4x4, intrinsics k: simd_float3x3, baseScale: SIMD2<Float>, level: Int,
+             width: Int, height: Int, warp: UnsafePointer<SIMD2<Float>>, warpScale: SIMD2<Float>) {
             worldToCamera = pose.inverse
             position = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
             right = SIMD3<Float>(pose.columns.0.x, pose.columns.0.y, pose.columns.0.z)
             up = SIMD3<Float>(pose.columns.1.x, pose.columns.1.y, pose.columns.1.z)
             back = SIMD3<Float>(pose.columns.2.x, pose.columns.2.y, pose.columns.2.z)
-            fx = k[0][0] * scale.x
-            fy = k[1][1] * scale.y
-            cx = k[2][0] * scale.x
-            cy = k[2][1] * scale.y
+            fx0 = k[0][0] * baseScale.x
+            fy0 = k[1][1] * baseScale.y
+            cx0 = k[2][0] * baseScale.x
+            cy0 = k[2][1] * baseScale.y
+            toLevel = 1 / Float(1 << level)
+            fx = fx0 * toLevel
+            fy = fy0 * toLevel
             self.width = width
             self.height = height
+            self.warp = warp
+            self.warpScale = warpScale
         }
     }
 
-    /// What a photo shows at a point: gray value and gradient (x, y, z of `sample`), where (level pixels)
-    /// and the point in camera space (x right, y up, z = depth along the view axis).
+    /// Where a point lands in a photo at one level (level pixels, warped), the point in camera space, and the
+    /// warp grid cell (index of its top-left grid point) with the position inside it.
+    private struct Projection {
+        let pixel: SIMD2<Float>
+        let c: SIMD3<Float>
+        let cell: Int
+        let tx: Float
+        let ty: Float
+    }
+
+    /// What a photo shows at a point: gray value and gradient (x, y, z of `sample`), where (level pixels),
+    /// the point in camera space (x right, y up, z = depth along the view axis), and the warp grid cell.
     private struct Look {
         let sample: SIMD3<Float>
         let pixel: SIMD2<Float>
         let x: Float
         let y: Float
         let z: Float
+        let cell: Int
+        let tx: Float
+        let ty: Float
     }
 
-    /// Nil when the point is behind the camera or outside the level's image (minus the margin).
+    /// Nil when the point is behind the camera or outside the level's image (minus the margin). The warp
+    /// offset is looked up where the pose alone projects the point.
     @inline(__always)
-    private static func project(_ p: SIMD3<Float>, _ camera: LevelCamera) -> (pixel: SIMD2<Float>, c: SIMD3<Float>)? {
+    private static func project(_ p: SIMD3<Float>, _ camera: LevelCamera) -> Projection? {
         let c = camera.worldToCamera * SIMD4<Float>(p.x, p.y, p.z, 1)
         let z = -c.z
         guard z > KeyframeSet.near else { return nil }
-        let u = camera.fx * c.x / z + camera.cx
-        let v = camera.cy - camera.fy * c.y / z
+        let u0 = camera.fx0 * c.x / z + camera.cx0
+        let v0 = camera.cy0 - camera.fy0 * c.y / z
+        let cell = PhotoWarp.locate(gridX: u0 * camera.warpScale.x, gridY: v0 * camera.warpScale.y,
+                                    columns: warpColumns, rows: warpRows)
+        let offset = PhotoWarp.interpolate(camera.warp, columns: warpColumns, cell: cell)
+        let u = (u0 + offset.x) * camera.toLevel
+        let v = (v0 + offset.y) * camera.toLevel
         let maxU = Float(camera.width) - margin
         let maxV = Float(camera.height) - margin
         guard u >= margin, v >= margin, u <= maxU, v <= maxV else { return nil }
-        return (SIMD2<Float>(u, v), SIMD3<Float>(c.x, c.y, z))
+        return Projection(pixel: SIMD2<Float>(u, v), c: SIMD3<Float>(c.x, c.y, z), cell: cell.index,
+                          tx: cell.tx, ty: cell.ty)
     }
 
     @inline(__always)
@@ -501,7 +625,8 @@ enum PhotoAligner {
         guard let projected = project(p, camera) else { return nil }
         let sample = GrayPyramid.sampleWithGradient(pixels, width: camera.width, height: camera.height,
                                                     x: projected.pixel.x, y: projected.pixel.y)
-        return Look(sample: sample, pixel: projected.pixel, x: projected.c.x, y: projected.c.y, z: projected.c.z)
+        return Look(sample: sample, pixel: projected.pixel, x: projected.c.x, y: projected.c.y, z: projected.c.z,
+                    cell: projected.cell, tx: projected.tx, ty: projected.ty)
     }
 
     @inline(__always)
@@ -509,6 +634,47 @@ enum PhotoAligner {
         guard let projected = project(p, camera) else { return nil }
         return GrayPyramid.sample(pixels, width: camera.width, height: camera.height,
                                   x: projected.pixel.x, y: projected.pixel.y)
+    }
+
+    /// Adds one observation to a photo's warp equations: its value changes by `ex`, `ey` per working-image
+    /// pixel of offset in x and y, spread over the cell's four grid points by their bilinear weights.
+    @inline(__always)
+    private static func addWarpObservation(_ system: inout BandedSystem, cell: Int, weights: SIMD4<Float>,
+                                           ex: Float, ey: Float, residual r: Float, weight: Double) {
+        // The eight unknowns, in increasing order: x and y of the cell's top two grid points, then of the
+        // bottom two.
+        let first = 2 * cell
+        let second = 2 * (cell + warpColumns)
+        let row = SIMD8<Double>(Double(ex * weights[0]), Double(ey * weights[0]),
+                                Double(ex * weights[1]), Double(ey * weights[1]),
+                                Double(ex * weights[2]), Double(ey * weights[2]),
+                                Double(ex * weights[3]), Double(ey * weights[3]))
+        let residual = Double(r)
+        for a in 0..<8 {
+            let ia = (a < 4 ? first : second) + (a & 3)
+            let wa = weight * row[a]
+            system.rhs[ia] -= wa * residual
+            for b in a..<8 {
+                let ib = (b < 4 ? first : second) + (b & 3)
+                system.add(ia, ib, wa * row[b])
+            }
+        }
+    }
+
+    /// Adds the pull of two neighboring grid points toward the same offset (`grid` in working-image pixels).
+    @inline(__always)
+    private static func addSmoothness(_ system: inout BandedSystem, grid: UnsafePointer<SIMD2<Float>>,
+                                      _ a: Int, _ b: Int, weight: Double) {
+        let difference = grid[a] - grid[b]
+        for axis in 0..<2 {
+            let ia = 2 * a + axis
+            let ib = 2 * b + axis
+            system.add(ia, ia, weight)
+            system.add(ib, ib, weight)
+            system.add(ia, ib, -weight)
+            system.rhs[ia] -= weight * Double(difference[axis])
+            system.rhs[ib] += weight * Double(difference[axis])
+        }
     }
 
     /// How a photo's exposure-corrected value at a point changes as the photo's camera turns about its own
@@ -568,6 +734,13 @@ enum PhotoAligner {
         let angle: Float
     }
 
+    /// One photo's warp step: its new grid (working-image pixels) and gain, and the largest move of a point.
+    private struct WarpStep {
+        let offsets: [SIMD2<Float>]
+        let gain: Float
+        let largest: Float
+    }
+
     /// The state of the alignment: points, observations, poses and gains, and per-observation buffers.
     private final class Solver {
         let points: [SIMD3<Float>]
@@ -586,6 +759,8 @@ enum PhotoAligner {
         /// Per point: sum and number of `values`.
         let sums: UnsafeMutableBufferPointer<Float>
         let counts: UnsafeMutableBufferPointer<Int32>
+        /// Every photo's warp grid (`warpCount` points each, working-image pixels).
+        let warps: UnsafeMutableBufferPointer<SIMD2<Float>>
 
         var viewCount: Int { keyframes.count }
 
@@ -609,10 +784,14 @@ enum PhotoAligner {
             sums.initialize(repeating: 0)
             let counts = UnsafeMutableBufferPointer<Int32>.allocate(capacity: pointCount)
             counts.initialize(repeating: 0)
+            let warps = UnsafeMutableBufferPointer<SIMD2<Float>>.allocate(
+                capacity: max(1, keyframes.count * PhotoAligner.warpCount))
+            warps.initialize(repeating: .zero)
             self.selected = selected
             self.values = values
             self.sums = sums
             self.counts = counts
+            self.warps = warps
         }
 
         deinit {
@@ -620,6 +799,7 @@ enum PhotoAligner {
             values.deallocate()
             sums.deallocate()
             counts.deallocate()
+            warps.deallocate()
         }
 
         /// How far photo k's camera is from its depth-aligned pose (meters, radians).
@@ -629,8 +809,53 @@ enum PhotoAligner {
 
         private func levelCamera(_ k: Int, pyramid: GrayPyramid, level: Int, pose: simd_float4x4) -> LevelCamera {
             let image = pyramid.levels[level]
-            return LevelCamera(pose: pose, intrinsics: keyframes[k].intrinsics, scale: pyramid.scale(level),
-                               width: image.width, height: image.height)
+            let working = pyramid.levels[0]
+            let warpScale = SIMD2<Float>(Float(PhotoAligner.warpColumns - 1) / Float(working.width),
+                                         Float(PhotoAligner.warpRows - 1) / Float(working.height))
+            return LevelCamera(pose: pose, intrinsics: keyframes[k].intrinsics, baseScale: pyramid.baseScale,
+                               level: level, width: image.width, height: image.height,
+                               warp: UnsafePointer(warps.baseAddress! + k * PhotoAligner.warpCount),
+                               warpScale: warpScale)
+        }
+
+        /// The largest offset of photo k's warp grid (working-image pixels).
+        func largestWarp(_ k: Int) -> Float {
+            var largest: Float = 0
+            let start = k * PhotoAligner.warpCount
+            for n in start..<(start + PhotoAligner.warpCount) {
+                largest = max(largest, simd_length(warps[n]))
+            }
+            return largest
+        }
+
+        func setWarp(_ k: Int, _ offsets: [SIMD2<Float>]) {
+            let start = k * PhotoAligner.warpCount
+            for n in 0..<min(offsets.count, PhotoAligner.warpCount) {
+                warps[start + n] = offsets[n]
+            }
+        }
+
+        func clearWarp(_ k: Int) {
+            let start = k * PhotoAligner.warpCount
+            for n in start..<(start + PhotoAligner.warpCount) {
+                warps[n] = .zero
+            }
+        }
+
+        /// Photo k's warp grid in full-resolution pixels.
+        func photoWarp(_ k: Int, pyramid: GrayPyramid) -> PhotoWarp {
+            let working = pyramid.levels[0]
+            let base = pyramid.baseScale
+            let start = k * PhotoAligner.warpCount
+            var offsets = [SIMD2<Float>](repeating: .zero, count: PhotoAligner.warpCount)
+            for n in 0..<PhotoAligner.warpCount {
+                let o = warps[start + n]
+                offsets[n] = SIMD2<Float>(o.x / base.x, o.y / base.y)
+            }
+            let cellWidth = Float(working.width) / Float(PhotoAligner.warpColumns - 1) / base.x
+            let cellHeight = Float(working.height) / Float(PhotoAligner.warpRows - 1) / base.y
+            return PhotoWarp(columns: PhotoAligner.warpColumns, rows: PhotoAligner.warpRows,
+                             cellWidth: cellWidth, cellHeight: cellHeight, offsets: offsets)
         }
 
         /// Chooses, per photo, at most one observation per pixel of the level: the one on the strongest
@@ -868,6 +1093,103 @@ enum PhotoAligner {
                 newGain = min(max(Float(gainNumerator / gainDenominator), PhotoAligner.minGain), PhotoAligner.maxGain)
             }
             return Step(pose: motion * pose, gain: newGain, shift: simd_length(shift), angle: simd_length(turn))
+        }
+
+        /// One Gauss-Newton step per photo for its warp grid, poses fixed (after `measure`).
+        func warpSteps(level: Int) -> [WarpStep?] {
+            let poses = self.poses
+            let gains = self.gains
+            let out = UnsafeMutableBufferPointer<WarpStep?>.allocate(capacity: viewCount)
+            out.initialize(repeating: nil)
+            defer {
+                out.baseAddress!.deinitialize(count: viewCount)
+                out.deallocate()
+            }
+            DispatchQueue.concurrentPerform(iterations: viewCount) { k in
+                out[k] = warpStep(view: k, level: level, pose: poses[k], gain: gains[k])
+            }
+            return Array(out)
+        }
+
+        private func warpStep(view k: Int, level: Int, pose: simd_float4x4, gain: Float) -> WarpStep? {
+            let range = viewStart[k]..<viewStart[k + 1]
+            guard range.count >= PhotoAligner.minObservations, let pyramid = pyramids[k] else { return nil }
+            let image = pyramid.levels[level]
+            let camera = levelCamera(k, pyramid: pyramid, level: level, pose: pose)
+            let count = PhotoAligner.warpCount
+            let columns = PhotoAligner.warpColumns
+            var system = BandedSystem(size: 2 * count, bandwidth: 2 * columns + 3)
+            let huber = PhotoAligner.huber
+            let minViews = Int32(PhotoAligner.minViewsPerPoint)
+            let noise = 1 / Double(PhotoAligner.intensityNoise * PhotoAligner.intensityNoise)
+            let toLevel = camera.toLevel
+            var gainNumerator: Double = 0
+            var gainDenominator: Double = 0
+            var used = 0
+            image.pixels.withUnsafeBufferPointer { pixels in
+                for o in range where selected[o] {
+                    let own = values[o]
+                    if own < 0 { continue }
+                    let p = Int(obsPoint[o])
+                    let n = counts[p]
+                    if n < minViews { continue }
+                    guard let look = PhotoAligner.look(at: points[p], camera, pixels) else { continue }
+                    let mean = (sums[p] - own) / Float(n - 1)
+                    let raw = look.sample.x
+                    let r = gain * raw - mean
+                    let size = abs(r)
+                    let w: Float = size <= huber ? 1 : huber / size
+                    gainNumerator += Double(w * raw * mean)
+                    gainDenominator += Double(w * raw * raw)
+                    // Value change per working-image pixel of offset (the gradient is per level pixel).
+                    let ex = gain * look.sample.y * toLevel
+                    let ey = gain * look.sample.z * toLevel
+                    let left = 1 - look.tx
+                    let top = 1 - look.ty
+                    let weights = SIMD4<Float>(left * top, look.tx * top, left * look.ty, look.tx * look.ty)
+                    PhotoAligner.addWarpObservation(&system, cell: look.cell, weights: weights, ex: ex, ey: ey,
+                                                    residual: r, weight: Double(w) * noise)
+                    used += 1
+                }
+            }
+            guard used >= PhotoAligner.minObservations else { return nil }
+
+            // Damping on the photos' part, then the pulls toward no offset and toward the neighbors' offsets.
+            system.scaleDiagonal(by: 1 + PhotoAligner.damping)
+            let grid = UnsafePointer(warps.baseAddress! + k * count)
+            let pull = 1 / Double(PhotoAligner.warpSigma * PhotoAligner.warpSigma)
+            let smooth = 1 / Double(PhotoAligner.warpSmoothness * PhotoAligner.warpSmoothness)
+            for node in 0..<count {
+                let offset = grid[node]
+                system.add(2 * node, 2 * node, pull)
+                system.add(2 * node + 1, 2 * node + 1, pull)
+                system.rhs[2 * node] -= pull * Double(offset.x)
+                system.rhs[2 * node + 1] -= pull * Double(offset.y)
+                if node % columns + 1 < columns {
+                    PhotoAligner.addSmoothness(&system, grid: grid, node, node + 1, weight: smooth)
+                }
+                if node + columns < count {
+                    PhotoAligner.addSmoothness(&system, grid: grid, node, node + columns, weight: smooth)
+                }
+            }
+            guard let delta = system.solve() else { return nil }
+
+            var offsets = [SIMD2<Float>](repeating: .zero, count: count)
+            var largest: Float = 0
+            for node in 0..<count {
+                var step = SIMD2<Float>(Float(delta[2 * node]), Float(delta[2 * node + 1]))
+                let length = simd_length(step)
+                if length > PhotoAligner.maxWarpStep {
+                    step *= PhotoAligner.maxWarpStep / length
+                }
+                largest = max(largest, min(length, PhotoAligner.maxWarpStep))
+                offsets[node] = grid[node] + step
+            }
+            var newGain = gain
+            if gainDenominator > 0 {
+                newGain = min(max(Float(gainNumerator / gainDenominator), PhotoAligner.minGain), PhotoAligner.maxGain)
+            }
+            return WarpStep(offsets: offsets, gain: newGain, largest: largest)
         }
     }
 

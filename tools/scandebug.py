@@ -281,6 +281,9 @@ class Package:
             for k in alignment.get("keyframes", []):
                 aligned[k["id"]] = k
             dropped = set(alignment.get("droppedKeyframes") or [])
+            photo_alignment = processing.get("photoAlignment") or {}
+            grid = (photo_alignment.get("warpColumns"), photo_alignment.get("warpRows"))
+            grid = grid if all(grid) else None
             for k in frames:
                 a = aligned.get(k["id"])
                 k["aligned"] = a["transform"] if a else None
@@ -289,6 +292,9 @@ class Package:
                 # Of that, how far lining the photos up with each other moved it (newer builds).
                 k["photoShiftMM"] = num(a["photoShiftMM"]) if a and "photoShiftMM" in a else None
                 k["photoAngleDegrees"] = num(a["photoAngleDegrees"]) if a and "photoAngleDegrees" in a else None
+                # The photo's warp grid (x, y offset per grid point, full-resolution pixels), if it was bent.
+                k["warp"] = a.get("warp") if a else None
+                k["warpGrid"] = grid if k["warp"] else None
                 # Left out by alignment (couldn't be lined up): not used for the model or texture.
                 k["dropped"] = k["id"] in dropped
             self.cache["keyframes"] = frames
@@ -758,6 +764,48 @@ def cmd_render(pkg, args):
     return written
 
 
+def warp_offset(k, x, y, size):
+    """The keyframe's warp offset at (x, y) in pixels of a photo of `size` (photo alignment's grid, bilinear)."""
+    warp, grid = k.get("warp"), k.get("warpGrid")
+    if not warp or not grid:
+        return 0.0, 0.0
+    columns, rows = grid
+    gx = min(max(x * (columns - 1) / size[0], 0.0), columns - 1.0)
+    gy = min(max(y * (rows - 1) / size[1], 0.0), rows - 1.0)
+    i = min(int(gx), columns - 2)
+    j = min(int(gy), rows - 2)
+    tx, ty = gx - i, gy - j
+    n = j * columns + i
+    du = dv = 0.0
+    for m, w in ((n, (1 - tx) * (1 - ty)), (n + 1, tx * (1 - ty)), (n + columns, (1 - tx) * ty),
+                 (n + columns + 1, tx * ty)):
+        du += w * warp[2 * m]
+        dv += w * warp[2 * m + 1]
+    return du * size[0] / k["width"], dv * size[1] / k["height"]
+
+
+def warp_photo(photo, k):
+    """The photo as the texture samples it: the pixel shown at q is the photo's pixel at q + warp(q)."""
+    grid = k.get("warpGrid")
+    if not k.get("warp") or not grid:
+        return photo
+    columns, rows = grid
+    w, h = photo.size
+    xs = [round(i * w / (columns - 1)) for i in range(columns)]
+    ys = [round(j * h / (rows - 1)) for j in range(rows)]
+
+    def source(x, y):
+        du, dv = warp_offset(k, x, y, photo.size)
+        return x + du, y + dv
+
+    data = []
+    for j in range(rows - 1):
+        for i in range(columns - 1):
+            x0, x1, y0, y1 = xs[i], xs[i + 1], ys[j], ys[j + 1]
+            data.append(((x0, y0, x1, y1), source(x0, y0) + source(x0, y1) + source(x1, y1) + source(x1, y0)))
+    return photo.transform(photo.size, Image.MESH, data, Image.BILINEAR)
+
+
 def cmd_photo(pkg, args):
     os.makedirs(pkg.out, exist_ok=True)
     _, textured = pkg.models()
@@ -774,6 +822,10 @@ def cmd_photo(pkg, args):
         transform = k["aligned"] or k["transform"]
         cam = Camera.from_keyframe(transform, k["intrinsics"], (k["width"], k["height"]), photo.size)
         panels = [label(photo.copy(), f"photo {ident}")]
+        if k.get("warp"):
+            # Bent by photo alignment: compare the model with the photo as the texture samples it.
+            photo = warp_photo(photo, k)
+            panels.append(label(photo.copy(), f"photo {ident} bent as the texture uses it"))
         if textured is not None and pkg.atlas() is not None:
             model = render(textured, cam, atlas=pkg.atlas(), cull=True)
             panels.append(label(model.copy(), "model from this camera"))
@@ -932,6 +984,12 @@ def cmd_info(pkg, args):
                 print("  largest photo-alignment moves: " + ", ".join(
                     f"#{k['id']} {num(k['photoShiftMM']):.0f} mm/{num(k['photoAngleDegrees']):.2f} deg"
                     for k in photo_moved))
+            if "warped" in pa:
+                print(f"  bending   {pa['warped']} photos bent by a warp grid ({pa.get('warpColumns')} x "
+                      f"{pa.get('warpRows')} points), offsets median {num(pa.get('medianWarpPixels'), 0.0):.0f} px, "
+                      f"largest {num(pa.get('largestWarpPixels'), 0.0):.0f} px (full photo); {pa.get('unbent', 0)} "
+                      f"left unbent; difference {num(pa['errorBefore']):.1f} -> {num(pa.get('errorRigid')):.1f} "
+                      f"(poses) -> {num(pa['errorAfter']):.1f} (bent)")
             if num(pa["errorAfter"], 0.0) > num(pa["errorBefore"], 0.0):
                 warnings.append("Lining the photos up with each other made them agree less (the gray-level "
                                 "difference grew).")
@@ -1911,6 +1969,9 @@ def synthetic_room(step=0.05, hole=False, table=True, ghost=False):
     return mesh, textured, atlas, world, rot
 
 
+WARP_GRID = (20, 16)
+
+
 def cmd_selftest(args):
     started = time.time()
     folder = os.path.join(OUT_ROOT, "_selftest")
@@ -1966,6 +2027,8 @@ def cmd_selftest(args):
         gains.append({"id": i, "rgb": [1.0 + 0.05 * i, 1.0, 0.95]})
         aligned.append({"id": i, "transform": true_transform, "shiftMM": 80.0 if i == 5 else 3.0 * i,
                         "angleDegrees": 0.1 * i, "photoShiftMM": 2.0 * i, "photoAngleDegrees": 0.05 * i})
+        if i == 2:  # bent by photo alignment: a uniform 60 px (full photo) shift to the right
+            aligned[-1]["warp"] = [60.0, 0.0] * (WARP_GRID[0] * WARP_GRID[1])
     files["capture.json"] = json.dumps({"version": 1, "keyframes": keyframes}).encode()
     frames = []
     for i in range(240):
@@ -1990,7 +2053,9 @@ def cmd_selftest(args):
                    "finalTriangles": mesh.face_count},
         "photoAlignment": {"photos": len(views), "moved": 7, "reverted": 1, "points": 52000,
                            "observations": 310000, "medianShiftMM": 12.5, "medianAngleDegrees": 0.35,
-                           "errorBefore": 21.4, "errorAfter": 13.9},
+                           "errorBefore": 21.4, "errorAfter": 11.2, "errorRigid": 13.9, "warped": 6, "unbent": 1,
+                           "medianWarpPixels": 24.0, "largestWarpPixels": 60.0, "warpColumns": WARP_GRID[0],
+                           "warpRows": WARP_GRID[1]},
         "gains": gains, "notes": ["Synthetic package for the self-test."]}).encode()
     files["report.json"] = json.dumps({
         "format": 1, "created": "2026-12-18T12:00:00Z", "name": "Self-test",
@@ -2026,7 +2091,22 @@ def cmd_selftest(args):
     text = shown.getvalue()
     print(text, end="")
     assert "lined up with each other by what they show: 7 of 8 moved" in text, "photo alignment line"
-    assert "21.4 -> 13.9 gray levels" in text, "photo alignment difference"
+    assert "21.4 -> 11.2 gray levels" in text, "photo alignment difference"
+    assert "6 photos bent by a warp grid (20 x 16 points)" in text and "13.9 (poses) -> 11.2 (bent)" in text, \
+        "bending line"
+    # The warp grid: keyframe 2's photo as the texture samples it is the photo moved 60 px (full) to the left.
+    k2 = pkg.keyframe(2)
+    assert k2["warpGrid"] == WARP_GRID and len(k2["warp"]) == 2 * WARP_GRID[0] * WARP_GRID[1], "warp grid"
+    photo2 = pkg.photo(k2)
+    du, dv = warp_offset(k2, 300.0, 200.0, photo2.size)
+    assert abs(du - 60.0 * photo2.size[0] / 1920) < 1e-6 and dv == 0.0, f"warp offset {du}, {dv}"
+    bent = warp_photo(photo2, k2)
+    shift = round(du)
+    row = 300
+    moved = [bent.getpixel((x, row)) for x in range(100, 700)]
+    expected = [photo2.getpixel((x + shift, row)) for x in range(100, 700)]
+    mismatch = sum(abs(a - b) for pa, pb in zip(moved, expected) for a, b in zip(pa, pb)) / (len(moved) * 3)
+    assert mismatch < 6, f"bent photo differs from the shifted photo by {mismatch:.1f}"
     assert "#7 14 mm/0.35 deg" in text, "largest photo-alignment moves"
     assert "photos 6.3" in text, "photo alignment seconds"
     assert "not to each other" not in text, "photo alignment warning on a package that has it"
@@ -2045,7 +2125,7 @@ def cmd_selftest(args):
     assert length(sub(tuple(centre), ghost_centre)) < 0.1, f"inside-out faces at {centre}, sheet at {ghost_centre}"
     assert back_facing(pkg, "arkit")[1] < 0.01, "ARKit's mesh has no inside-out faces"
     images = cmd_render(pkg, argparse.Namespace(size=args.size, views="all", mode=",".join(MODES)))
-    images += cmd_photo(pkg, argparse.Namespace(ids=[0, 3]))
+    images += cmd_photo(pkg, argparse.Namespace(ids=[0, 2, 3]))
     images += cmd_path(pkg, argparse.Namespace(size=args.size))
     for image in images:
         img = Image.open(image).convert("RGB")

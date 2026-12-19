@@ -62,7 +62,9 @@ struct HelpView: View {
                             + "drift: texture edges line up and walls don't double. Frames that drifted too far are "
                             + "matched again starting from their neighbors; the few that still don't fit are left out. "
                             + "Then the photos are lined up with each other by what they show (edges, patterns), so "
-                            + "a door frame or a skirting board doesn't jump where the texture switches photos.")
+                            + "a door frame or a skirting board doesn't jump where the texture switches photos. Where "
+                            + "shifting a photo isn't enough (a frame standing out of the wall, lens distortion), it "
+                            + "is also bent slightly.")
                     HelpRow("archivebox", "Keep raw capture",
                             "Saves the photos and depth frames with the scan so it can be reprocessed later. "
                             + "Uses 100–600 MB per scan (megabytes; the Library shows the size).")

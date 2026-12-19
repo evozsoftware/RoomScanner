@@ -45,8 +45,9 @@ struct ScanSettingsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle("Align photos and depth", isOn: $alignFrames)
                         caption("Snaps every photo and depth frame onto the mesh before texturing, then lines the "
-                                + "photos up with each other by what they show. This fixes small shifts from tracking "
-                                + "drift: straighter texture edges and fewer double walls.")
+                                + "photos up with each other by what they show (shifting and slightly bending them). "
+                                + "This fixes small shifts from tracking drift: straighter texture edges and fewer "
+                                + "double walls.")
                     }
                 } header: {
                     Text("Processing at Finish")

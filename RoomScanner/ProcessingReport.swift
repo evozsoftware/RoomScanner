@@ -15,6 +15,9 @@ struct ProcessingReport: Codable, Sendable {
         /// Of that, how far lining the photos up with each other moved it (photo alignment).
         var photoShiftMM: Float? = nil
         var photoAngleDegrees: Float? = nil
+        /// The photo's warp grid (`PhotoWarp`): x and y offset of every grid point, row by row, in
+        /// full-resolution pixels (grid size in `PhotoAlignment`). Nil when the photo isn't warped.
+        var warp: [Float]? = nil
     }
 
     struct Alignment: Codable, Sendable {
@@ -75,6 +78,17 @@ struct ProcessingReport: Codable, Sendable {
         /// at its points, before and after.
         let errorBefore: Float
         let errorAfter: Float
+        /// The same after the poses alone, before the photos were bent.
+        var errorRigid: Float? = nil
+        /// Photos bent by a warp grid, and photos left unbent (their grid would move too far or fit worse).
+        var warped: Int? = nil
+        var unbent: Int? = nil
+        /// Over the bent photos: median and largest offset of a grid point (full-resolution pixels).
+        var medianWarpPixels: Float? = nil
+        var largestWarpPixels: Float? = nil
+        /// Warp grid points across and down; the grid spans the photo.
+        var warpColumns: Int? = nil
+        var warpRows: Int? = nil
     }
 
     /// A photo's exposure and white-balance gain (multiplies its sRGB colors).
@@ -162,7 +176,10 @@ struct ProcessingReport: Codable, Sendable {
                                         points: r.points, observations: r.observations,
                                         medianShiftMM: r.medianShift * 1000,
                                         medianAngleDegrees: r.medianAngle * 180 / .pi,
-                                        errorBefore: r.errorBefore, errorAfter: r.errorAfter)
+                                        errorBefore: r.errorBefore, errorAfter: r.errorAfter,
+                                        errorRigid: r.errorRigid, warped: r.warped, unbent: r.unbent,
+                                        medianWarpPixels: r.medianWarp, largestWarpPixels: r.largestWarp,
+                                        warpColumns: PhotoAligner.warpColumns, warpRows: PhotoAligner.warpRows)
         guard var a = alignment else { return }
         var position: [Int: Int] = [:]
         for (i, keyframe) in r.views.keyframes.enumerated() {
@@ -182,6 +199,15 @@ struct ProcessingReport: Codable, Sendable {
             a.keyframes[i].angleDegrees = motion.angle * 180 / .pi
             a.keyframes[i].photoShiftMM = r.shifts[j] * 1000
             a.keyframes[i].photoAngleDegrees = r.angles[j] * 180 / .pi
+            if let warp = r.warps[j] {
+                var values: [Float] = []
+                values.reserveCapacity(warp.offsets.count * 2)
+                for offset in warp.offsets {
+                    values.append((offset.x * 10).rounded() / 10)
+                    values.append((offset.y * 10).rounded() / 10)
+                }
+                a.keyframes[i].warp = values
+            }
         }
         alignment = a
     }

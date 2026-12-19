@@ -202,8 +202,11 @@ enum ScanProcessor {
         let before = String(format: "%.1f", r.errorBefore)
         let after = String(format: "%.1f", r.errorAfter)
         var text = "Lined up \(r.moved) of \(photos) photos with each other by what they show (edges, patterns): "
-            + "typical extra shift \(shift) mm and \(angle)°. Where there is detail they now differ by \(after) "
-            + "instead of \(before) gray levels (of 255)."
+            + "typical extra shift \(shift) mm and \(angle)°"
+        if r.warped > 0 {
+            text += ", and bent \(r.warped) of them slightly where edges still didn't meet"
+        }
+        text += ". Where there is detail they now differ by \(after) instead of \(before) gray levels (of 255)."
         if r.reverted > 0 {
             text += " \(r.reverted) kept their earlier pose (they would have moved too far or fit worse)."
         }
