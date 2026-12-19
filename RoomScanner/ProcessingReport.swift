@@ -8,9 +8,13 @@ struct ProcessingReport: Codable, Sendable {
     struct KeyframeAlignment: Codable, Sendable {
         let id: Int
         /// The photo's camera after alignment: the pose its texture was projected with.
-        let transform: [Float]
-        let shiftMM: Float
-        let angleDegrees: Float
+        var transform: [Float]
+        /// How far it moved from its raw pose in all.
+        var shiftMM: Float
+        var angleDegrees: Float
+        /// Of that, how far lining the photos up with each other moved it (photo alignment).
+        var photoShiftMM: Float? = nil
+        var photoAngleDegrees: Float? = nil
     }
 
     struct Alignment: Codable, Sendable {
@@ -19,7 +23,7 @@ struct ProcessingReport: Codable, Sendable {
         let medianShiftMM: Float
         let errorBeforeMM: Float
         let errorAfterMM: Float
-        let keyframes: [KeyframeAlignment]
+        var keyframes: [KeyframeAlignment]
         /// How far each depth frame's camera moved, in stream order (0 for frames left out).
         let depthShiftsMM: [Float]
         /// Frames matched only when started from their neighbors' correction.
@@ -55,6 +59,24 @@ struct ProcessingReport: Codable, Sendable {
         var backFacingArea: Float? = nil
     }
 
+    /// The photos lined up with each other by what they show (`PhotoAligner`).
+    struct PhotoAlignment: Codable, Sendable {
+        let photos: Int
+        let moved: Int
+        /// Put back to their depth-aligned pose: they would have moved too far or fit worse.
+        let reverted: Int
+        /// Surface points on detail, and point-photo pairs.
+        let points: Int
+        let observations: Int
+        /// Over the photos that moved.
+        let medianShiftMM: Float
+        let medianAngleDegrees: Float
+        /// Root mean square difference (gray levels, 0–255) between each photo and the other photos' mean
+        /// at its points, before and after.
+        let errorBefore: Float
+        let errorAfter: Float
+    }
+
     /// A photo's exposure and white-balance gain (multiplies its sRGB colors).
     struct Gain: Codable, Sendable {
         let id: Int
@@ -65,9 +87,10 @@ struct ProcessingReport: Codable, Sendable {
     var date = Date()
     var meshDetail: String
     var alignFrames: Bool
-    /// Seconds per step: align, mesh, colors, texture, total.
+    /// Seconds per step: align, mesh, photos (photo alignment), colors, texture, total.
     var seconds: [String: Double] = [:]
     var alignment: Alignment?
+    var photoAlignment: PhotoAlignment?
     var fusion: Fusion?
     var gains: [Gain] = []
     var notes: [String] = []
@@ -130,6 +153,37 @@ struct ProcessingReport: Codable, Sendable {
         report.droppedKeyframes = a.droppedKeyframeIDs
         report.droppedDepthFrames = droppedDepthFrames
         return report
+    }
+
+    /// Records the photo alignment: its summary, and every photo's final pose (the one its texture is
+    /// projected with) with how far photo alignment moved it. `raw` are the keyframes before any alignment.
+    mutating func recordPhotoAlignment(_ r: PhotoAligner.Result, raw: [Keyframe]) {
+        photoAlignment = PhotoAlignment(photos: r.views.count, moved: r.moved, reverted: r.reverted,
+                                        points: r.points, observations: r.observations,
+                                        medianShiftMM: r.medianShift * 1000,
+                                        medianAngleDegrees: r.medianAngle * 180 / .pi,
+                                        errorBefore: r.errorBefore, errorAfter: r.errorAfter)
+        guard var a = alignment else { return }
+        var position: [Int: Int] = [:]
+        for (i, keyframe) in r.views.keyframes.enumerated() {
+            position[keyframe.id] = i
+        }
+        var original: [Int: simd_float4x4] = [:]
+        for keyframe in raw {
+            original[keyframe.id] = keyframe.cameraTransform
+        }
+        for i in a.keyframes.indices {
+            let id = a.keyframes[i].id
+            guard let j = position[id] else { continue }
+            let pose = r.views.keyframes[j].cameraTransform
+            let motion = ProcessingReport.change(from: original[id] ?? pose, to: pose)
+            a.keyframes[i].transform = pose.floats
+            a.keyframes[i].shiftMM = motion.shift * 1000
+            a.keyframes[i].angleDegrees = motion.angle * 180 / .pi
+            a.keyframes[i].photoShiftMM = r.shifts[j] * 1000
+            a.keyframes[i].photoAngleDegrees = r.angles[j] * 180 / .pi
+        }
+        alignment = a
     }
 
     /// JSON as written to processing.json and report.json: readable, and NaN or infinity as strings

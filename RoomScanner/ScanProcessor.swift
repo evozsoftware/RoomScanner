@@ -6,7 +6,8 @@ import simd
 /// 1. ARKit's mesh (the "scaffold") from the anchors, stored with the raw capture.
 /// 2. Align: every photo and depth frame is matched to the scaffold (PoseRefiner).
 /// 3. Mesh: the scaffold itself (Standard) or our own fusion of the depth frames (High, Fine).
-/// 4. Photo colors and the texture atlas from the aligned photos.
+/// 4. Photo alignment: the photos are lined up with each other on the mesh by what they show (PhotoAligner).
+/// 5. Photo colors and the texture atlas from the aligned photos.
 enum ScanProcessor {
     /// Progress for the processing overlay: a message and, when known, a fraction 0...1.
     typealias Report = @Sendable (_ message: String, _ fraction: Double?) -> Void
@@ -103,7 +104,20 @@ enum ScanProcessor {
             notes.append("No photos were captured, so the model has no colors.")
         } else {
             report("Loading photos…", nil)
-            if let views = KeyframeSet(keyframes: keyframes) {
+            if var views = KeyframeSet(keyframes: keyframes) {
+                if options.alignFrames {
+                    let photoStart = CFAbsoluteTimeGetCurrent()
+                    report("Lining up photos… 0%", 0)
+                    let photos = views.count
+                    if let aligned = PhotoAligner.align(mesh, views: views, progress: { f in
+                        report("Lining up photos… \(Int(f * 100))%", f)
+                    }) {
+                        views = aligned.views
+                        diagnostics.recordPhotoAlignment(aligned, raw: input)
+                        notes.append(photoAlignmentNote(aligned, photos: photos))
+                    }
+                    diagnostics.seconds["photos"] = CFAbsoluteTimeGetCurrent() - photoStart
+                }
                 var stepStart = CFAbsoluteTimeGetCurrent()
                 report("Coloring from photos… 0%", 0)
                 let photo = PhotoColorizer.colorize(mesh, views: views) { fraction in
@@ -177,6 +191,23 @@ enum ScanProcessor {
         guard up * 10 < keyframes.count else { return nil }
         return "Only \(up) of \(keyframes.count) photos look up, so the tops of the walls, the upper corners and "
             + "the ceiling may be missing or blurry. Next time, point the phone up at them now and then."
+    }
+
+    private static func photoAlignmentNote(_ r: PhotoAligner.Result, photos: Int) -> String {
+        guard r.moved > 0 else {
+            return "Lining the photos up with each other: too little detail (edges, patterns) to move any of them."
+        }
+        let shift = Int((r.medianShift * 1000).rounded())
+        let angle = String(format: "%.1f", r.medianAngle * 180 / .pi)
+        let before = String(format: "%.1f", r.errorBefore)
+        let after = String(format: "%.1f", r.errorAfter)
+        var text = "Lined up \(r.moved) of \(photos) photos with each other by what they show (edges, patterns): "
+            + "typical extra shift \(shift) mm and \(angle)°. Where there is detail they now differ by \(after) "
+            + "instead of \(before) gray levels (of 255)."
+        if r.reverted > 0 {
+            text += " \(r.reverted) kept their earlier pose (they would have moved too far or fit worse)."
+        }
+        return text
     }
 
     private static func alignmentNote(_ a: PoseRefiner.Alignment, keyframes: Int, depthFrames: Int) -> String {

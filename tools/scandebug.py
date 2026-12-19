@@ -3,7 +3,8 @@
 
 Needs Python 3.9+ and Pillow. Commands:
 
-  info     PACKAGE              build, settings, notes, timings, alignment, fusion, photos, warnings
+  info     PACKAGE              build, settings, notes, timings, alignment (to the mesh, and of the photos
+                                to each other), fusion, photos, warnings
   render   PACKAGE [options]    images of the model: dollhouse (iso1-4), plan, walls from inside (wall1-4);
                                 --mode back marks inside-out faces (no camera in front of them) in red
   photo    PACKAGE ID [ID ...]  one keyframe: its photo, the model seen from its camera, both blended,
@@ -23,6 +24,7 @@ view of a few hundred thousand triangles takes several seconds.
 
 import argparse
 import colorsys
+import contextlib
 import io
 import json
 import math
@@ -284,6 +286,9 @@ class Package:
                 k["aligned"] = a["transform"] if a else None
                 k["shiftMM"] = num(a["shiftMM"]) if a else None
                 k["angleDegrees"] = num(a["angleDegrees"]) if a else None
+                # Of that, how far lining the photos up with each other moved it (newer builds).
+                k["photoShiftMM"] = num(a["photoShiftMM"]) if a and "photoShiftMM" in a else None
+                k["photoAngleDegrees"] = num(a["photoAngleDegrees"]) if a and "photoAngleDegrees" in a else None
                 # Left out by alignment (couldn't be lined up): not used for the model or texture.
                 k["dropped"] = k["id"] in dropped
             self.cache["keyframes"] = frames
@@ -913,6 +918,30 @@ def cmd_info(pkg, args):
                     f"#{k['id']} {num(k['shiftMM']):.0f} mm/{num(k['angleDegrees']):.1f} deg" for k in moved))
             if num(a["errorAfterMM"], 0.0) > num(a["errorBeforeMM"], 0.0):
                 warnings.append("Alignment increased the distance to ARKit's mesh.")
+        pa = p.get("photoAlignment")
+        if pa:
+            print(f"  photos    lined up with each other by what they show: {pa['moved']} of {pa['photos']} moved, "
+                  f"median {num(pa['medianShiftMM']):.1f} mm / {num(pa['medianAngleDegrees']):.2f} deg, "
+                  f"{pa['reverted']} kept their pose; {pa['points']:,} points on detail, "
+                  f"{pa['observations']:,} views of them")
+            print(f"            difference between the photos {num(pa['errorBefore']):.1f} -> "
+                  f"{num(pa['errorAfter']):.1f} gray levels (rms, of 255)")
+            photo_moved = sorted((k for k in (a or {}).get("keyframes", []) if "photoShiftMM" in k),
+                                 key=lambda k: -num(k["photoShiftMM"], 0.0))[:5]
+            if photo_moved and num(photo_moved[0]["photoShiftMM"], 0.0) > 0:
+                print("  largest photo-alignment moves: " + ", ".join(
+                    f"#{k['id']} {num(k['photoShiftMM']):.0f} mm/{num(k['photoAngleDegrees']):.2f} deg"
+                    for k in photo_moved))
+            if num(pa["errorAfter"], 0.0) > num(pa["errorBefore"], 0.0):
+                warnings.append("Lining the photos up with each other made them agree less (the gray-level "
+                                "difference grew).")
+            if pa["photos"] and pa["reverted"] > 0.25 * pa["photos"]:
+                warnings.append(f"{pa['reverted']} of {pa['photos']} photos could not be lined up with the others "
+                                "(they would have moved too far or fit worse): check them with `photo`.")
+        elif p.get("alignFrames") and a:
+            warnings.append("The photos were matched to the mesh but not to each other (build before photo "
+                            "alignment, or too little detail): texture edges can zigzag where the texture "
+                            "switches photos. Reprocess with a current build.")
         fu = p.get("fusion")
         if fu:
             print(f"  fusion    voxel {num(fu['voxelSize']) * 100:.0f} cm, truncation {num(fu['truncation']) * 100:.0f} cm, "
@@ -1936,7 +1965,7 @@ def cmd_selftest(args):
         files[f"depth/{stem}.dmap".replace(".dmap", ".depth")] = compressor.compress(depth.tobytes()) + compressor.flush()
         gains.append({"id": i, "rgb": [1.0 + 0.05 * i, 1.0, 0.95]})
         aligned.append({"id": i, "transform": true_transform, "shiftMM": 80.0 if i == 5 else 3.0 * i,
-                        "angleDegrees": 0.1 * i})
+                        "angleDegrees": 0.1 * i, "photoShiftMM": 2.0 * i, "photoAngleDegrees": 0.05 * i})
     files["capture.json"] = json.dumps({"version": 1, "keyframes": keyframes}).encode()
     frames = []
     for i in range(240):
@@ -1950,7 +1979,7 @@ def cmd_selftest(args):
     files["depth_frames.json"] = json.dumps(frames).encode()
     files["processing.json"] = json.dumps({
         "version": 1, "date": "2026-12-18T12:00:00Z", "meshDetail": "fine", "alignFrames": True,
-        "seconds": {"align": 4.2, "mesh": 30.5, "colors": 3.1, "texture": 12.0, "total": 50.0},
+        "seconds": {"align": 4.2, "mesh": 30.5, "photos": 6.3, "colors": 3.1, "texture": 12.0, "total": 56.3},
         "alignment": {"alignedKeyframes": 6, "alignedDepthFrames": 230, "medianShiftMM": 6.5,
                       "errorBeforeMM": 14.2, "errorAfterMM": 6.1, "keyframes": aligned,
                       "depthShiftsMM": [2.0 + (i % 17) for i in range(240)] + ["nan"],
@@ -1959,6 +1988,9 @@ def cmd_selftest(args):
         "fusion": {"voxelSize": 0.01, "truncation": 0.04, "blocks": 30000, "depthFrames": 240,
                    "priorNormalSign": 1, "extractedTriangles": 800000, "afterCleanupTriangles": 790000,
                    "finalTriangles": mesh.face_count},
+        "photoAlignment": {"photos": len(views), "moved": 7, "reverted": 1, "points": 52000,
+                           "observations": 310000, "medianShiftMM": 12.5, "medianAngleDegrees": 0.35,
+                           "errorBefore": 21.4, "errorAfter": 13.9},
         "gains": gains, "notes": ["Synthetic package for the self-test."]}).encode()
     files["report.json"] = json.dumps({
         "format": 1, "created": "2026-12-18T12:00:00Z", "name": "Self-test",
@@ -1988,7 +2020,18 @@ def cmd_selftest(args):
     room = Room(base)
     assert abs(((room.yaw_degrees - 20 + 45) % 90) - 45) < 1.0, f"room yaw {room.yaw_degrees:.1f}"
     assert abs(room.size1 * room.size2 - 12.0) < 0.6, f"room size {room.size1:.2f} x {room.size2:.2f}"
-    cmd_info(pkg, args)
+    shown = io.StringIO()
+    with contextlib.redirect_stdout(shown):
+        cmd_info(pkg, args)
+    text = shown.getvalue()
+    print(text, end="")
+    assert "lined up with each other by what they show: 7 of 8 moved" in text, "photo alignment line"
+    assert "21.4 -> 13.9 gray levels" in text, "photo alignment difference"
+    assert "#7 14 mm/0.35 deg" in text, "largest photo-alignment moves"
+    assert "photos 6.3" in text, "photo alignment seconds"
+    assert "not to each other" not in text, "photo alignment warning on a package that has it"
+    k3 = pkg.keyframe(3)
+    assert k3["photoShiftMM"] == 6.0 and abs(k3["photoAngleDegrees"] - 0.15) < 1e-9, "per-photo photo alignment"
     # Inside-out: the sheet behind wall 3 faces away from every camera, nothing else does.
     faces, area, _ = back_facing(pkg, "model")
     assert abs(area - GHOST[3] * GHOST[4]) < 0.05, f"inside-out area {area:.2f} m2"

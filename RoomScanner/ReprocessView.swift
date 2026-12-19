@@ -66,8 +66,9 @@ struct ReprocessSheet: View {
 
                 Section {
                     Toggle("Align photos and depth", isOn: $alignFrames)
-                    Text("Matches every photo and depth frame to ARKit's mesh first, so texture edges line up "
-                         + "and walls don't double where tracking drifted.")
+                    Text("Matches every photo and depth frame to ARKit's mesh first, then lines the photos up "
+                         + "with each other by what they show, so texture edges line up and walls don't double "
+                         + "where tracking drifted.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } footer: {

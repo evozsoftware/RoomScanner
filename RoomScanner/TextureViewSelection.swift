@@ -4,13 +4,14 @@ import simd
 /// Chooses one keyframe per triangle for the photo texture.
 ///
 /// 1. Every triangle lists the keyframes that see all three corners (inside the photo with a margin,
-///    consistent with the LiDAR depth) and face it, scored by facing × resolution × sharpness, and less
-///    where a corner lies next to an object's outline in that photo's depth map (there the photo may show
-///    the object in front instead). Resolution counts only up to about 1.3 mm per pixel (more than the
-///    atlas can usually hold), so a slightly closer photo doesn't win by default and break a wall into
-///    many patches. Triangles that no photo passes this test for (object edges where the depth is
-///    unreliable) get a relaxed test with a penalty, and as a last resort photos that see them at a
-///    grazing angle.
+///    consistent with the LiDAR depth) and face it, scored by facing × resolution × sharpness × nearness,
+///    and less where a corner lies next to an object's outline in that photo's depth map (there the photo
+///    may show the object in front instead). Resolution counts only up to about 1.3 mm per pixel (more
+///    than the atlas can usually hold), so a slightly closer photo doesn't win by default and break a wall
+///    into many patches. Nearness: what is left of a photo's pose error (a fraction of a degree) moves it
+///    farther on a far surface, so a photo from 3 m counts half as much as one from right in front.
+///    Triangles that no photo passes this test for (object edges where the depth is unreliable) get a
+///    relaxed test with a penalty, and as a last resort photos that see them at a grazing angle.
 /// 2. Photo consistency: the triangle's mean color is measured in every candidate photo (small,
 ///    exposure-corrected thumbnails, averaged over a few pixels), together with how sharply the color
 ///    changes there (contrast). Photos far from the consensus of the others are dropped: they show
@@ -21,7 +22,8 @@ import simd
 ///    (a Potts smoothness term, solved by iterated conditional modes). A seam costs more where the two
 ///    photos disagree about the triangle's color and where the color changes sharply (an edge, where a
 ///    seam would show as a step), so seams end up in plain areas where they don't show.
-/// 4. Patches that are still tiny are merged into a neighboring patch whose photo sees them.
+/// 4. Patches that are still tiny, or thin (a chain of single triangles along an edge, where a photo that
+///    puts the edge a little elsewhere won), are merged into a neighboring patch whose photo sees them.
 enum TextureViewSelection {
     static let candidatesPerFace = 8
     /// Corners must project at least this many pixels inside the photo.
@@ -41,6 +43,13 @@ enum TextureViewSelection {
     /// Patches with fewer faces are merged into a neighboring patch when its photo sees them.
     static let minPatchFaces = 24
     static let mergeRelativeScore: Float = 0.15
+    /// Patches up to this many faces are merged too when they are thin: at least `thinPatchBorder` of
+    /// their faces' neighbors use other photos (a strip one triangle wide has about half; a strip two
+    /// rows wide a quarter, a compact patch of 400 faces about a tenth).
+    static let maxThinPatchFaces = 400
+    static let thinPatchBorder: Float = 0.4
+    /// A view from this far (meters) counts half as much as one from right in front.
+    static let halfWeightDistance: Float = 3
     /// Score factor for views that only pass the relaxed visibility test.
     static let relaxedPenalty: Float = 0.25
     /// Last resort for faces no photo sees at `minFacing` or better: photos that see them at least this
@@ -190,7 +199,7 @@ enum TextureViewSelection {
                 let e2 = qc - qa
                 let pixelArea = abs(e1.x * e2.y - e1.y * e2.x) * 0.5
                 let resolution = max(min(pixelArea, densityCap), 0.01)
-                var score = facing * resolution * sharpness[k]
+                var score = facing * resolution * sharpness[k] * nearness(distance)
                 if nearEdge[ia * l + j] || nearEdge[ib * l + j] || nearEdge[ic * l + j] {
                     score *= edgePenalty
                 }
@@ -226,7 +235,7 @@ enum TextureViewSelection {
                     let e2 = qc - qa
                     let pixelArea = abs(e1.x * e2.y - e1.y * e2.x) * 0.5
                     let resolution = max(min(pixelArea, densityCap), 0.01)
-                    let score = facing * resolution * sharpness[k] * grazingPenalty
+                    let score = facing * resolution * sharpness[k] * nearness(distance) * grazingPenalty
                     insert(Int32(k), score: score, at: base, candView: candView, candScore: candScore)
                 }
             }
@@ -257,7 +266,14 @@ enum TextureViewSelection {
         let e2x = qc.x - qa.x
         let e2y = qc.y - qa.y
         let pixelArea = abs(e1x * e2y - e1y * e2x) * 0.5
-        return facing * max(min(pixelArea, densityCap), 0.01) * relaxedPenalty
+        return facing * max(min(pixelArea, densityCap), 0.01) * nearness(distance) * relaxedPenalty
+    }
+
+    /// 1 right in front of the surface, ½ at `halfWeightDistance`.
+    @inline(__always)
+    private static func nearness(_ distance: Float) -> Float {
+        let d = distance / halfWeightDistance
+        return 1 / (1 + d * d)
     }
 
     @inline(__always)
@@ -584,8 +600,9 @@ enum TextureViewSelection {
         return 0
     }
 
-    /// Merges patches with fewer than `minPatchFaces` faces into the neighboring photo most of their
-    /// border touches, face by face where that photo sees the face well enough.
+    /// Merges patches with fewer than `minPatchFaces` faces, and thin ones up to `maxThinPatchFaces`, into
+    /// the neighboring photo most of their border touches, face by face where that photo sees the face well
+    /// enough.
     private static func mergeSmallPatches(_ labels: inout [Int32], candView: UnsafeMutableBufferPointer<Int32>,
                                           candScore: UnsafeMutableBufferPointer<Float>,
                                           adjacency: WeldedAdjacency) {
@@ -611,7 +628,10 @@ enum TextureViewSelection {
                         }
                     }
                 }
-                guard members.count < minPatchFaces else { continue }
+                guard members.count < minPatchFaces
+                        || (members.count <= maxThinPatchFaces
+                            && isThin(members, label: k, labels: labels, adjacency: adjacency))
+                else { continue }
 
                 around.removeAll(keepingCapacity: true)
                 aroundCounts.removeAll(keepingCapacity: true)
@@ -645,5 +665,22 @@ enum TextureViewSelection {
                 }
             }
         }
+    }
+
+    /// Whether at least `thinPatchBorder` of the patch's face neighbors (faces sharing a corner, those
+    /// sharing an edge twice) use another photo: a strip one or two triangles wide.
+    private static func isThin(_ members: [Int32], label k: Int32, labels: [Int32],
+                               adjacency: WeldedAdjacency) -> Bool {
+        var outside = 0
+        var total = 0
+        for g in members {
+            adjacency.forEachNeighbor(of: Int(g)) { h in
+                total += 1
+                if labels[h] != k {
+                    outside += 1
+                }
+            }
+        }
+        return total > 0 && Float(outside) >= thinPatchBorder * Float(total)
     }
 }

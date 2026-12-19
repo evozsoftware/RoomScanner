@@ -35,7 +35,9 @@ final class KeyframeSet: @unchecked Sendable {
     let cameras: [KeyframeCamera]
     /// Six planes per keyframe (xyz = normal, w = offset), inside when dot(xyz, p) + w >= 0.
     private let planes: [SIMD4<Float>]
-    /// Meters, 0 where there is no depth.
+    /// Keeps the depth maps alive; shared with the same keyframes at other poses (`moved(to:)`).
+    private let depthStore: DepthStore
+    /// Meters, 0 where there is no depth (`depthStore`'s buffer).
     private let depthValues: UnsafeMutableBufferPointer<Float>
 
     var count: Int { cameras.count }
@@ -75,11 +77,32 @@ final class KeyframeSet: @unchecked Sendable {
         self.keyframes = kept
         self.cameras = cameras
         self.planes = planes
+        self.depthStore = DepthStore(buffer)
         self.depthValues = buffer
     }
 
-    deinit {
-        depthValues.deallocate()
+    /// The same keyframes at new poses (photo alignment): `moved` must be this set's keyframes in the
+    /// same order, only with other camera and depth transforms. The depth maps are shared, not reloaded.
+    func moved(to moved: [Keyframe]) -> KeyframeSet {
+        KeyframeSet(moving: self, to: moved)
+    }
+
+    private init(moving other: KeyframeSet, to moved: [Keyframe]) {
+        precondition(moved.count == other.keyframes.count, "moved(to:) needs one keyframe per keyframe")
+        var cameras: [KeyframeCamera] = []
+        var planes: [SIMD4<Float>] = []
+        cameras.reserveCapacity(moved.count)
+        planes.reserveCapacity(moved.count * 6)
+        for (i, keyframe) in moved.enumerated() {
+            let camera = KeyframeSet.makeCamera(keyframe, depthOffset: other.cameras[i].depthOffset)
+            cameras.append(camera)
+            planes.append(contentsOf: KeyframeSet.frustumPlanes(transform: keyframe.cameraTransform, camera: camera))
+        }
+        self.keyframes = moved
+        self.cameras = cameras
+        self.planes = planes
+        self.depthStore = other.depthStore
+        self.depthValues = other.depthValues
     }
 
     // MARK: - Queries
@@ -234,5 +257,19 @@ final class KeyframeSet: @unchecked Sendable {
             let n = p.x * r0 + p.y * r1 + p.z * r2
             return SIMD4<Float>(n.x, n.y, n.z, p.w - simd_dot(n, origin))
         }
+    }
+}
+
+/// Owns the buffer of all depth maps of a keyframe set, so sets of the same keyframes at other poses can
+/// share it.
+private final class DepthStore: @unchecked Sendable {
+    let values: UnsafeMutableBufferPointer<Float>
+
+    init(_ values: UnsafeMutableBufferPointer<Float>) {
+        self.values = values
+    }
+
+    deinit {
+        values.deallocate()
     }
 }
